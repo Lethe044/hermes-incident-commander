@@ -9,11 +9,17 @@ Modules:
     watchdog             - polls real system metrics (psutil) and triggers
                             Claude-based triage + safe, allow-listed
                             auto-remediation.
-    notifier             - sends Discord / Slack / PagerDuty alerts.
+    notifier             - sends Discord / Slack / Microsoft Teams /
+                            PagerDuty / generic-webhook alerts.
     dashboard            - renders a single self-contained HTML incident
                             dashboard.
     prometheus_exporter  - optional /metrics endpoint for existing
                             Prometheus/Grafana stacks.
 """
 
-__all__ = ["dashboard", "notifier", "prometheus_exporter", "watchdog"]
+# Single source of truth for the runtime version string (`--version`, the
+# Prometheus build_info metric). Must match `version` in pyproject.toml -
+# tests/test_monitor.py::TestVersion enforces that.
+__version__ = "2.9.0"
+
+__all__ = ["__version__", "dashboard", "notifier", "prometheus_exporter", "watchdog"]

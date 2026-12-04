@@ -1,9 +1,11 @@
 # ⚕ Hermes Incident Commander
 
 [![CI](https://github.com/Lethe044/hermes-incident-commander/actions/workflows/ci.yml/badge.svg)](https://github.com/Lethe044/hermes-incident-commander/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Lethe044/hermes-incident-commander/blob/main/LICENSE)
+[![Docker](https://github.com/Lethe044/hermes-incident-commander/actions/workflows/docker.yml/badge.svg)](https://github.com/Lethe044/hermes-incident-commander/actions/workflows/docker.yml)
+[![PyPI](https://img.shields.io/pypi/v/hermes-incident-commander.svg)](https://pypi.org/project/hermes-incident-commander/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://github.com/Lethe044/hermes-incident-commander/blob/main/pyproject.toml)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/Lethe044/hermes-incident-commander/blob/main/CONTRIBUTING.md)
 
 > **An autonomous SRE agent that detects, diagnoses, and heals production infrastructure - then learns from every incident it resolves.**
 
@@ -14,7 +16,46 @@ no Hermes installation required.
 
 ---
 
-## What's New
+## What's New in 2.9.0
+
+- 📦 **`pip install hermes-incident-commander`** and **`docker run
+  ghcr.io/lethe044/hermes-incident-commander`** - every GitHub Release now
+  publishes to PyPI (Trusted Publishing, no stored token) and pushes a
+  multi-arch (amd64/arm64) image to GitHub Container Registry. The image
+  runs as a non-root user, has a real `HEALTHCHECK`, and works with a
+  read-only root filesystem and all capabilities dropped. See
+  [Quick Start](#quick-start).
+- 🐛 **The systemd service now honors quiet hours and the flapping
+  throttle.** Until now, quiet hours, flapping notification throttling and
+  the "still ongoing after quiet hours" notice only applied to `--once`
+  runs - the long-running mode that `install-watchdog.sh` installs silently
+  ignored them. Both modes now share one incident handler.
+- 🛟 **Claude being unavailable no longer takes the watchdog down.** A
+  missing API key, network error or rate limit during triage used to crash
+  the long-running watchdog and drop the incident. It now falls back to a
+  rule-based diagnosis: the incident is still recorded, indexed and paged
+  (auto-remediation is never attempted on a fallback diagnosis).
+- 🔔 **P0 escalation / re-notify** - `p0_renotify_minutes` (and optional
+  `p0_renotify_max`) send a reminder while a P0 stays unresolved, even
+  during the watchdog's cooldown or a flapping throttle. Reminders reuse
+  the original diagnosis (no extra Claude call), respect quiet hours, and
+  stop the moment the breach recovers.
+- 🟦 **Teams Adaptive Cards** - `TEAMS_WEBHOOK_FORMAT=adaptive` for Teams
+  Workflows webhooks, which reject the classic MessageCard format.
+- 📈 **More Prometheus metrics + Grafana panels** -
+  `hermes_watchdog_incidents_total{severity}`,
+  `hermes_watchdog_p0_escalations_open`,
+  `hermes_watchdog_last_check_timestamp_seconds` (alert when the watchdog
+  itself goes stale) and `hermes_watchdog_build_info`. The importable
+  Grafana dashboard now has panels for these plus the flapping and
+  quiet-hours gauges, and a test guarantees it never references a metric
+  the exporter doesn't serve.
+- 🧰 `--version` on every CLI, `--print-example-config` (the annotated
+  example config ships inside the wheel), and `--metrics-host` for
+  containers.
+
+<details>
+<summary><b>Earlier releases</b> (2.0.0 - 2.8.0)</summary>
 
 - 💬 **Microsoft Teams notification channel** - `TEAMS_WEBHOOK_URL` posts a
   MessageCard, colored by severity, alongside Discord/Slack/PagerDuty/the
@@ -116,9 +157,44 @@ no Hermes installation required.
   systemd units, get Claude-powered triage, and (opt-in) safe auto-remediation.
   No Hermes install needed.
 - 📊 **Offline HTML Dashboard**, **CI on every push**, a written
-  **[SAFETY.md](SAFETY.md)** threat model, and a living **[ROADMAP.md](ROADMAP.md)**.
+  **[SAFETY.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/SAFETY.md)** threat model, and a living **[ROADMAP.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/ROADMAP.md)**.
 
-Full history in [CHANGELOG.md](CHANGELOG.md) · what's coming in [ROADMAP.md](ROADMAP.md).
+</details>
+
+Full history in [CHANGELOG.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/CHANGELOG.md) · what's coming in [ROADMAP.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/ROADMAP.md).
+
+---
+
+## Quick Start
+
+Three ways to run the standalone watchdog (observe-only by default - it
+never restarts or deletes anything unless you opt in with an allow-list):
+
+```bash
+# 1. From PyPI
+pip install hermes-incident-commander
+export ANTHROPIC_API_KEY=sk-ant-...
+hermes-ic-watchdog --once                                   # one check, then exit
+hermes-ic-watchdog --print-example-config > watchdog.yaml   # annotated config to edit
+hermes-ic-watchdog --config watchdog.yaml --validate-config
+
+# 2. With Docker (multi-arch image from GitHub Container Registry)
+docker run -d --name hermes-watchdog \
+  -e ANTHROPIC_API_KEY=sk-ant-... \
+  -v hermes-data:/home/hermes/.hermes \
+  -v /:/host:ro \
+  -p 127.0.0.1:9877:9877 \
+  ghcr.io/lethe044/hermes-incident-commander:latest \
+  --metrics-host 0.0.0.0 --metrics-port 9877 --disk-path /host
+
+# 3. From source
+git clone https://github.com/Lethe044/hermes-incident-commander
+cd hermes-incident-commander && pip install -e .
+python -m monitor.watchdog --once
+```
+
+No API key yet? The watchdog still runs: incidents are detected, recorded
+and notified with a rule-based diagnosis instead of Claude triage.
 
 ---
 
@@ -166,7 +242,7 @@ python demo/demo_incident.py --scenario cpu-runaway-process
 - Creates a **new prevention skill** in `~/.hermes/skills/` so it handles this faster next time
 
 <p align="center">
-  <img src="docs/assets/demo-terminal-example.svg" alt="Illustrative example of demo_incident.py output" width="700">
+  <img src="https://raw.githubusercontent.com/Lethe044/hermes-incident-commander/main/docs/assets/demo-terminal-example.svg" alt="Illustrative example of demo_incident.py output" width="700">
 </p>
 
 <p align="center"><sub>Illustrative example of what a run looks like - hand-assembled from real transcript
@@ -174,7 +250,7 @@ shapes, not a captured live session (turn count, timings, and exact tool calls w
 
 > ⚠️ The demo and the RL training environment give the model **full terminal
 > access**. Only run them in a disposable sandbox/VM/container - see
-> [SAFETY.md](SAFETY.md).
+> [SAFETY.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/SAFETY.md).
 
 ---
 
@@ -185,13 +261,14 @@ project. `monitor/watchdog.py` runs as an always-on process on any Linux host
 and needs nothing but `ANTHROPIC_API_KEY`:
 
 ```bash
-pip install -e .              # or: pip install -r requirements.txt psutil
+pip install hermes-incident-commander   # or from a checkout: pip install -e .
 
 export ANTHROPIC_API_KEY=sk-ant-...
 # optional, for real-time alerts (any subset - all can be set at once):
 export DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 export SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
 export TEAMS_WEBHOOK_URL=https://outlook.office.com/webhook/...
+export TEAMS_WEBHOOK_FORMAT=adaptive  # only for Teams *Workflows* webhooks (default: messagecard)
 export PAGERDUTY_ROUTING_KEY=...
 export GENERIC_WEBHOOK_URL=...        # any endpoint that accepts a JSON POST
 export GENERIC_WEBHOOK_TEMPLATE='{"text": {message}}'   # optional - match a specific target's schema
@@ -210,6 +287,10 @@ python -m monitor.watchdog --config monitor/watchdog_config.yaml --auto-remediat
 
 # Also serve Prometheus-format metrics at http://127.0.0.1:9877/metrics
 python -m monitor.watchdog --metrics-port 9877
+
+# Installed from PyPI? Every module also has a console script:
+#   hermes-ic-watchdog, hermes-ic-search, hermes-ic-dashboard, hermes-ic-notify-test
+hermes-ic-watchdog --version
 
 # Learn a per-hour baseline so a predictable nightly batch job doesn't page you
 python -m monitor.watchdog --adaptive-thresholds
@@ -237,7 +318,7 @@ Unlike the demo/training environment, the watchdog **never gives the model
 shell access**. It collects real metrics with `psutil`, sends only numbers to
 Claude, and any remediation is restricted to an explicit allow-list you
 configure (restart *this specific* service, clean *this specific* log
-directory). Full threat model in [SAFETY.md](SAFETY.md). `--dry-run` runs one
+directory). Full threat model in [SAFETY.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/SAFETY.md). `--dry-run` runs one
 check and prints exactly what would be restarted or deleted (prefixed
 `[DRY RUN]`) without doing it or notifying anyone - a safe way to validate a
 new `watchdog_config.yaml` before turning `--auto-remediate` on for real.
@@ -293,6 +374,29 @@ auto-remediation and PagerDuty bookkeeping entirely). If a breach is still
 active once the window closes, the next poll sends one notification
 noting how long it's been running - "silent during quiet hours" doesn't
 mean "silent forever" if the problem outlasts the maintenance window.
+Since 2.9.0 this works identically in `--once` (cron) runs and in the
+long-running mode the systemd installer sets up.
+
+For P0s specifically, a single page can be easy to miss. Set
+`p0_renotify_minutes` to have the watchdog send a reminder while a P0 is
+still breaching:
+
+```yaml
+p0_renotify_minutes: 30   # remind every 30 min while the P0 is unresolved (0 = off, the default)
+p0_renotify_max: 3        # optional cap on reminders per incident (0 = no cap)
+```
+
+Reminders go to the same channels with the same PagerDuty `dedup_key`,
+reuse the original diagnosis (no extra Claude call or cost), are held
+during quiet hours, and stop the moment the breach recovers. They also
+fire during the watchdog's `cooldown_minutes` and while repeat pages are
+throttled as flapping - exactly the situations where a still-burning P0
+would otherwise go quiet.
+
+If Claude triage fails (no `ANTHROPIC_API_KEY`, a network error, a rate
+limit), the watchdog doesn't crash: it writes the incident with a
+rule-based diagnosis (a failed watched service is P1, a resource threshold
+is P2), notifies as usual, and never runs auto-remediation on it.
 
 Every incident is also indexed by `monitor/incident_db.py` (SQLite, with a
 full-text search index when your Python's SQLite has FTS5 - falling back to
@@ -340,7 +444,7 @@ a "Download CSV" button that exports exactly what's currently visible
 round-trip.
 
 <p align="center">
-  <img src="docs/assets/dashboard-screenshot.png" alt="Hermes Incident Commander dashboard, rendered from monitor/dashboard.py with sample data, including the incidents-per-day trend chart" width="700">
+  <img src="https://raw.githubusercontent.com/Lethe044/hermes-incident-commander/main/docs/assets/dashboard-screenshot.png" alt="Hermes Incident Commander dashboard, rendered from monitor/dashboard.py with sample data, including the incidents-per-day trend chart" width="700">
 </p>
 
 <p align="center"><sub>Real output of <code>monitor/dashboard.py</code> - rendered from sample incident history (including the category breakdown, 14-day trend chart, search box with CSV export, and a flapping badge), not a mockup.</sub></p>
@@ -352,11 +456,39 @@ exposing `hermes_watchdog_cpu_percent`, `hermes_watchdog_mem_percent`,
 `hermes_watchdog_disk_percent`, `hermes_watchdog_failed_services_count`,
 a `hermes_watchdog_breach{metric="..."}` gauge per tracked metric, and
 `hermes_watchdog_flapping`/`hermes_watchdog_in_quiet_hours` reflecting the
-current incident's suppression state. It binds to `127.0.0.1` by default
-and is read-only - it cannot be used to control the watchdog. Import
-[`docs/assets/grafana-dashboard.json`](docs/assets/grafana-dashboard.json)
-into Grafana to get CPU/memory/disk gauges and a breach timeline without
-building panels by hand.
+current incident's suppression state, `hermes_watchdog_incidents_total{severity="..."}`,
+`hermes_watchdog_p0_escalations_open`, `hermes_watchdog_build_info{version="..."}`
+and `hermes_watchdog_last_check_timestamp_seconds` - alert on
+`time() - hermes_watchdog_last_check_timestamp_seconds > 600` to find out
+when the watchdog itself has stopped. It binds to `127.0.0.1` by default
+(`--metrics-host` changes that, for containers) and is read-only - it
+cannot be used to control the watchdog. Import
+[`docs/assets/grafana-dashboard.json`](https://github.com/Lethe044/hermes-incident-commander/blob/main/docs/assets/grafana-dashboard.json)
+into Grafana to get CPU/memory/disk gauges, a breach timeline, flapping /
+quiet-hours / open-P0 / watchdog-staleness stats and incidents per hour by
+severity, without building panels by hand.
+
+### Docker
+
+The image (`ghcr.io/lethe044/hermes-incident-commander`, or `docker build
+.` from a checkout) runs `hermes-ic-watchdog` as an unprivileged user with
+`/metrics` on port 9877 and a `HEALTHCHECK` that fails if the poll loop
+stops. [`docker-compose.example.yml`](https://github.com/Lethe044/hermes-incident-commander/blob/main/docker-compose.example.yml)
+is a hardened starting point (read-only root filesystem, all capabilities
+dropped, `no-new-privileges`, port published on localhost only).
+
+What a container can and can't see:
+
+- **CPU and memory** come from `/proc`, which reports host-wide numbers.
+- **Disk** needs the host filesystem mounted read-only (`-v /:/host:ro`)
+  and `--disk-path /host`; otherwise you're measuring the container's own
+  overlay filesystem.
+- **systemd services** can't be watched or restarted from inside a
+  container - use the systemd installer for that. Leave
+  `watched_services`/`restart_services` empty in a container config.
+- Never mount `/var/run/docker.sock` into it. Nothing here needs it, and
+  it would turn a read-only monitor into something that can control the
+  host (see SAFETY.md).
 
 ---
 
@@ -430,6 +562,7 @@ graph LR
     ROOT --> DOCS["📁 docs/"]
     ROOT --> CI["📁 .github/workflows/"]
     ROOT --> REQ["📄 requirements.txt · pyproject.toml"]
+    ROOT --> DOCKER["🐳 Dockerfile · docker-compose.example.yml"]
 
     SKILLS --> SKILL_MD["📄 incident-commander/SKILL.md<br/>← install into ~/.hermes/skills/"]
 
@@ -439,7 +572,7 @@ graph LR
     DEMO --> DEMO_PY["🐍 demo_incident.py<br/>← standalone sandboxed demo"]
 
     MON --> WATCHDOG["🐍 watchdog.py<br/>← real-host monitor, no Hermes needed"]
-    MON --> NOTIFY["🐍 notifier.py<br/>← Discord / Slack / PagerDuty, with retry"]
+    MON --> NOTIFY["🐍 notifier.py<br/>← Discord / Slack / Teams / PagerDuty / webhook, with retry"]
     MON --> DASH["🐍 dashboard.py<br/>← offline HTML dashboard + search"]
     MON --> PROM["🐍 prometheus_exporter.py<br/>← optional /metrics endpoint"]
     MON --> IDB["🐍 incident_db.py<br/>← SQLite + full-text search"]
@@ -448,13 +581,15 @@ graph LR
 
     SCRIPTS --> INSTALL["🔧 install-watchdog.sh<br/>← one-command systemd install, dry-run by default"]
 
-    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 220 pytest cases"]
+    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 269 pytest cases"]
 
     DOCS --> SETUP["📄 SETUP.md"]
     DOCS --> WRITEUP["📄 WRITEUP.md"]
     DOCS --> ASSETS["🖼️ assets/<br/>← dashboard screenshot, demo mockup, Grafana JSON"]
 
-    CI --> CIWORKFLOW["⚙️ ci.yml<br/>← tests + smoke test on every push"]
+    CI --> CIWORKFLOW["⚙️ ci.yml<br/>← tests, smoke test, wheel build on every push"]
+    CI --> PUBWORKFLOW["⚙️ publish.yml<br/>← PyPI release (Trusted Publishing)"]
+    CI --> DOCKERWORKFLOW["⚙️ docker.yml<br/>← image smoke test + GHCR release"]
 
     style ROOT fill:#1e3a5f,color:#fff
     style SKILL_MD fill:#1a4731,color:#fff
@@ -470,6 +605,9 @@ graph LR
     style FLAP fill:#1a4731,color:#fff
     style INSTALL fill:#7b2d00,color:#fff
     style CIWORKFLOW fill:#2d2d2d,color:#fff
+    style PUBWORKFLOW fill:#2d2d2d,color:#fff
+    style DOCKERWORKFLOW fill:#2d2d2d,color:#fff
+    style DOCKER fill:#1e3a5f,color:#fff
 ```
 
 ---
@@ -568,11 +706,13 @@ pip install pytest pytest-asyncio psutil
 # Fast sanity check, no dependencies beyond the stdlib + pyyaml
 python environments/incident_env.py --smoke-test
 
-# Run full test suite (220 tests: scenarios, reward function, skill file,
-# demo script, notifier incl. Teams/PagerDuty + retry/backoff + generic
-# webhook w/ custom templates, watchdog dry-run/resolve wiring/
-# --validate-config/notification throttling/quiet hours + still-ongoing
-# notice, Prometheus exporter incl. flapping/quiet-hours gauges, incident
+# Run full test suite (269 tests: scenarios, reward function, skill file,
+# demo script, notifier incl. Teams MessageCard/Adaptive Card + PagerDuty +
+# retry/backoff + generic webhook w/ custom templates, watchdog dry-run/
+# resolve wiring/--validate-config/notification throttling/quiet hours +
+# still-ongoing notice in both --once and long-running mode, P0
+# escalation reminders, triage-failure fallback, Prometheus exporter incl.
+# counters/staleness/Grafana-dashboard consistency, incident
 # search + stats + prune/archive (SQLite/FTS + CSV/JSON export), adaptive
 # baseline, flapping detection + threshold suggestion, dashboard incl.
 # search box + trend + clickable category charts + CSV download)
@@ -585,8 +725,10 @@ pytest tests/test_monitor.py::TestSafeRemediation -v
 ```
 
 CI runs both of the above automatically on every push and PR across Python
-3.10, 3.11, and 3.12 - see the badge at the top of this README or
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+3.10, 3.11, and 3.12, builds the wheel and runs every console script from a
+clean virtualenv, and builds + smoke-tests the Docker image (including its
+`HEALTHCHECK`) - see the badges at the top of this README or
+[`.github/workflows/`](https://github.com/Lethe044/hermes-incident-commander/tree/main/.github/workflows).
 
 ---
 
@@ -618,20 +760,20 @@ CI runs both of the above automatically on every push and PR across Python
 ## Contributing
 
 New incident scenarios, notifier integrations, and dashboard improvements are
-welcome - see [CONTRIBUTING.md](CONTRIBUTING.md) for how to get set up and
-what a good PR looks like, and [ROADMAP.md](ROADMAP.md) if you want ideas.
+welcome - see [CONTRIBUTING.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/CONTRIBUTING.md) for how to get set up and
+what a good PR looks like, and [ROADMAP.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/ROADMAP.md) if you want ideas.
 This project is meant to keep growing - if you use it and hit a rough edge,
 please open an issue even if you don't have time to fix it yourself.
 
 ## Safety
 
-Please read [SAFETY.md](SAFETY.md) before pointing anything in this repo at
+Please read [SAFETY.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/SAFETY.md) before pointing anything in this repo at
 a machine you care about - demo mode and the watchdog have very different
 risk profiles.
 
 ## License
 
-MIT - see [LICENSE](LICENSE).
+MIT - see [LICENSE](https://github.com/Lethe044/hermes-incident-commander/blob/main/LICENSE).
 
 ---
 

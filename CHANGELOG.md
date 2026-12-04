@@ -3,7 +3,90 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.8.0] - Unreleased
+## [2.9.0] - Unreleased
+
+### Added
+- **PyPI releases** - `.github/workflows/publish.yml` builds the sdist and
+  wheel on every published GitHub Release, checks the tag matches
+  `pyproject.toml`, smoke-tests the wheel in a clean virtualenv, and
+  uploads with PyPI Trusted Publishing (OIDC - no stored API token). The
+  annotated example config now ships inside the wheel as package data.
+- **Docker image** - a `Dockerfile` (non-root user, `HEALTHCHECK` that
+  fails if the poll loop stalls, works with `--read-only` and
+  `--cap-drop ALL`), a hardened `docker-compose.example.yml`, and
+  `.github/workflows/docker.yml`, which builds and smoke-tests the image on
+  every push/PR and pushes a multi-arch (linux/amd64 + linux/arm64) image
+  to `ghcr.io/<owner>/hermes-incident-commander` with `X.Y.Z`, `X.Y` and
+  `latest` tags on release.
+- **P0 escalation / re-notify** - `p0_renotify_minutes` (0 = off, the
+  default) sends a reminder while a P0 is still breaching, and
+  `p0_renotify_max` optionally caps reminders per incident. Reminders reuse
+  the stored diagnosis (no extra Claude call), keep the same PagerDuty
+  `dedup_key`, are held during quiet hours, stop as soon as the breach
+  recovers, and fire during the watchdog's cooldown and a flapping
+  throttle. Tracked in `p0_escalations.json`; validated by
+  `--validate-config`, which also warns if the interval is shorter than
+  `poll_interval_seconds`.
+- **Teams Adaptive Cards** - `TEAMS_WEBHOOK_FORMAT=adaptive` (or
+  `Notifier(teams_webhook_format="adaptive")`) sends an Adaptive Card 1.4
+  in the envelope Teams Workflows webhooks expect, with a
+  severity-colored heading and a Severity/Source fact set. Default stays
+  `messagecard`; unknown values fall back to it. Captured by
+  `install-watchdog.sh` too.
+- **New Prometheus metrics** - `hermes_watchdog_incidents_total{severity}`
+  (counter; P0-P3 series always present, starting at 0),
+  `hermes_watchdog_p0_escalations_open`,
+  `hermes_watchdog_last_check_timestamp_seconds` (for alerting when the
+  watchdog itself goes stale) and `hermes_watchdog_build_info{version}`.
+- **Grafana dashboard panels** for flapping, quiet hours, open P0
+  escalations, time since last check, watchdog version, and incidents per
+  hour by severity (`docs/assets/grafana-dashboard.json`).
+- **CLI**: `--version` on `hermes-ic-watchdog`, `hermes-ic-search` and
+  `hermes-ic-dashboard`; `--print-example-config` (prints the packaged,
+  annotated example config); `--metrics-host` (default `127.0.0.1`, for
+  containers).
+- **CI `package` job** - builds the sdist/wheel, runs `twine check
+  --strict`, installs the wheel in a clean virtualenv and runs every
+  console script on every push.
+
+### Fixed
+- **The long-running watchdog ignored quiet hours, the flapping
+  notification throttle and the "still ongoing after quiet hours" notice.**
+  They were only implemented in `run_once()` (`--once`), while
+  `watch_forever()` - the mode `install-watchdog.sh` installs as a systemd
+  service - paged on every incident regardless. Both now share a single
+  `handle_incident()`. `watch_forever()` also now passes the config to
+  `write_incident()`, so flapping reports from the service include the
+  suggested threshold fix.
+- **A Claude triage failure crashed the long-running watchdog** (missing
+  `ANTHROPIC_API_KEY`, network error, rate limit, API outage) and the
+  incident that triggered it was never recorded or paged. `safe_triage()`
+  now falls back to a rule-based diagnosis (failed service = P1, resource
+  threshold = P2) so the incident is still written, indexed and notified;
+  `recommended_actions` is always empty on a fallback, so
+  auto-remediation never runs on it. The watchdog also prints a note at
+  startup when no API key is set.
+- Packaging metadata uses an SPDX `license = "MIT"` expression (the
+  table form and license classifier are deprecated by setuptools), and
+  README links/images are absolute so they render on PyPI.
+- Removed the last em dashes from `requirements.txt` and `.env.example`;
+  `.env.example` now lists every supported variable.
+
+### Tests
+- 49 new tests: `TestWatchForeverParity` (6), `TestP0Escalation` (18),
+  `TestTeamsAdaptiveCard` (6), `TestVersion` (4, including pyproject /
+  `__version__` / CHANGELOG consistency), `TestPrometheusNewMetrics` (5,
+  including a check that every metric referenced by the Grafana dashboard
+  is actually exported), `TestTriageFallback` (5), `TestMetricsHostFlag`
+  (2) and `TestExampleConfig` (3). 269 tests total. The Docker image was
+  also built and run by hand (version, packaged config validation,
+  non-root uid, `/metrics`, `HEALTHCHECK` reaching `healthy`, and a forced
+  breach under `--read-only --cap-drop ALL` producing a fallback report
+  without crashing), and `install-watchdog.sh` was re-run end-to-end
+  against a stub `systemctl` to confirm `TEAMS_WEBHOOK_FORMAT` reaches the
+  EnvironmentFile.
+
+## [2.8.0] - Released
 
 ### Added
 - **Microsoft Teams notification channel** - `TEAMS_WEBHOOK_URL` (or
@@ -35,6 +118,7 @@ This project follows [Semantic Versioning](https://semver.org/).
   and never reached the installed systemd service. Now captures all of
   them.
 
+### Tests
 - 13 new tests: `TestIncidentDBPrune` archive tests (5), Prometheus
   flapping/quiet-hours gauge tests (3), and Microsoft Teams tests in
   `TestNotifier` (5). 220 tests total across the suite. `install-watchdog.sh`

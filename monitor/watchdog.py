@@ -61,13 +61,20 @@ except ImportError:
     ANTHROPIC_AVAILABLE = False
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from monitor import __version__
 from monitor.notifier import Notifier
-from monitor.prometheus_exporter import start_metrics_server, update_latest_metrics
+from monitor.prometheus_exporter import (
+    record_incident,
+    set_open_p0_escalations,
+    start_metrics_server,
+    update_latest_metrics,
+)
 
 INCIDENT_DIR = Path.home() / ".hermes" / "incidents"
 HISTORY_LOG = INCIDENT_DIR / "history.jsonl"
 OPEN_INCIDENTS_FILE = INCIDENT_DIR / "open_pagerduty_incidents.json"
 PENDING_QUIET_FILE = INCIDENT_DIR / "pending_quiet_notifications.json"
+ESCALATION_FILE = INCIDENT_DIR / "p0_escalations.json"
 
 DEFAULT_MODEL = "claude-sonnet-4-20250514"
 
@@ -102,6 +109,15 @@ class WatchdogConfig:
     # optional and defaults to every day. A window may wrap midnight
     # (start > end). See in_quiet_hours().
     quiet_hours: list[dict[str, Any]] = field(default_factory=list)
+    # P0 escalation / re-notify: if a P0 incident's breach is still active
+    # this many minutes after the last notification about it, send a
+    # reminder (no new Claude call - it reuses the original diagnosis).
+    # 0 disables it. Reminders respect quiet hours like any other page.
+    # See check_p0_escalations().
+    p0_renotify_minutes: int = 0
+    # Maximum reminders per P0 incident; 0 means no cap (keep reminding
+    # every p0_renotify_minutes until the breach recovers).
+    p0_renotify_max: int = 0
 
     @classmethod
     def from_file(cls, path: str) -> WatchdogConfig:
@@ -221,6 +237,22 @@ def validate_config(path: str) -> tuple[list[str], list[str]]:
         warnings.append(
             "'auto_remediate' is enabled but the allow-list has no 'restart_services' or "
             "'clean_log_dirs' entries - auto-remediation will never do anything"
+        )
+
+    for name in ("p0_renotify_minutes", "p0_renotify_max"):
+        value = getattr(cfg, name)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            errors.append(f"'{name}' must be an integer >= 0, got {value!r}")
+    if (
+        isinstance(cfg.p0_renotify_minutes, int) and not isinstance(cfg.p0_renotify_minutes, bool)
+        and cfg.p0_renotify_minutes > 0
+        and isinstance(cfg.poll_interval_seconds, int) and not isinstance(cfg.poll_interval_seconds, bool)
+        and cfg.p0_renotify_minutes * 60 < cfg.poll_interval_seconds
+    ):
+        warnings.append(
+            f"'p0_renotify_minutes' ({cfg.p0_renotify_minutes} min) is shorter than "
+            f"'poll_interval_seconds' ({cfg.poll_interval_seconds}s) - reminders can only go out "
+            "once per poll, so they will be sent less often than configured"
         )
 
     if not isinstance(cfg.quiet_hours, list):
@@ -497,6 +529,57 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
         }
 
 
+_CATEGORY_BY_BREACH_KEY = {"service": "service", "disk": "disk", "mem": "memory", "cpu": "cpu"}
+
+
+def fallback_diagnosis(metrics: Metrics, breaches: dict[str, bool], reason: str) -> dict[str, Any]:
+    """A rule-based diagnosis used when Claude triage is unavailable (no
+    API key, network/API error, rate limit). The incident is still
+    recorded, indexed and paged - an outage of the triage model must never
+    mean an outage of the alert itself. Severity is deliberately
+    conservative: a failed watched service is P1, a resource threshold is
+    P2. `recommended_actions` is always empty, so auto-remediation never
+    runs on a fallback diagnosis."""
+    breached = [k for k in ("service", "disk", "mem", "cpu") if breaches.get(k)]
+    category = _CATEGORY_BY_BREACH_KEY.get(breached[0], "unknown") if breached else "unknown"
+    severity = "P1" if "service" in breached else "P2"
+    summary = (
+        f"Thresholds breached: {', '.join(breached) or 'none'} "
+        f"(cpu={metrics.cpu_percent:.1f}%, mem={metrics.mem_percent:.1f}%, "
+        f"disk={metrics.disk_percent:.1f}%, failed services={metrics.failed_services or 'none'})."
+    )
+    return {
+        "severity": severity,
+        "category": category,
+        "root_cause_hypothesis": f"Claude triage unavailable ({reason}). {summary}",
+        "recommended_actions": [],
+        "report_markdown": (
+            f"# Incident Report (rule-based fallback)\n\n"
+            f"**Date**: {metrics.timestamp}\n"
+            f"**Severity**: {severity}\n\n"
+            f"Claude triage was unavailable for this incident: {reason}\n\n"
+            f"## Metrics\n"
+            f"- CPU: {metrics.cpu_percent:.1f}%\n"
+            f"- Memory: {metrics.mem_percent:.1f}%\n"
+            f"- Disk: {metrics.disk_percent:.1f}%\n"
+            f"- Failed services: {metrics.failed_services or 'none'}\n"
+            f"- Breached: {', '.join(breached) or 'none'}\n\n"
+            f"No automatic remediation is attempted on a fallback diagnosis."
+        ),
+        "triage_fallback": True,
+    }
+
+
+def safe_triage(metrics: Metrics, breaches: dict[str, bool], cfg: WatchdogConfig) -> dict[str, Any]:
+    """triage_with_claude(), but never raises - see fallback_diagnosis()."""
+    try:
+        return triage_with_claude(metrics, breaches, cfg)
+    except Exception as exc:  # noqa: BLE001 - any triage failure must degrade, not crash
+        reason = f"{type(exc).__name__}: {exc}"[:300]
+        print(f"  !! Claude triage failed ({reason}) - using rule-based fallback diagnosis")
+        return fallback_diagnosis(metrics, breaches, reason)
+
+
 # ---------------------------------------------------------------------------
 # Safe, allow-listed remediation - NEVER arbitrary shell execution
 # ---------------------------------------------------------------------------
@@ -633,6 +716,156 @@ def _save_pending_quiet_notices(data: dict[str, Any], path: Path | None = None) 
 
 
 # ---------------------------------------------------------------------------
+# P0 escalation / re-notify tracking
+# ---------------------------------------------------------------------------
+
+def _load_escalations(path: Path | None = None) -> dict[str, Any]:
+    """Maps a PagerDuty-style dedup_key to the state of an open P0 incident
+    that may need reminder notifications: {"keys", "category",
+    "first_seen", "last_notified", "reminders", "report"}. `path` is
+    resolved fresh on every call so it can be monkeypatched in tests."""
+    path = path if path is not None else ESCALATION_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_escalations(data: dict[str, Any], path: Path | None = None) -> None:
+    path = path if path is not None else ESCALATION_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def _parse_iso(ts: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _track_p0_escalation(
+    cfg: WatchdogConfig,
+    dedup_key: str,
+    breach_keys: list[str],
+    category: str,
+    timestamp: str,
+    notified: bool,
+    report_path: Path,
+) -> None:
+    """Starts (or refreshes) escalation tracking for a P0 incident. A
+    brand-new entry keeps its `first_seen`; `last_notified` only moves
+    forward when a notification actually went out, so a suppressed page
+    (quiet hours, flapping throttle) still becomes eligible for a reminder
+    once the suppression ends. No-op when p0_renotify_minutes is 0."""
+    if not isinstance(cfg.p0_renotify_minutes, int) or cfg.p0_renotify_minutes <= 0:
+        return
+    try:
+        state = _load_escalations()
+        entry = state.get(dedup_key)
+        if entry is None:
+            entry = {
+                "keys": sorted(breach_keys),
+                "category": category,
+                "first_seen": timestamp,
+                "last_notified": timestamp if notified else None,
+                "reminders": 0,
+                "report": str(report_path),
+            }
+        else:
+            entry["keys"] = sorted(set(entry.get("keys", [])) | set(breach_keys))
+            entry["report"] = str(report_path)
+            if notified:
+                entry["last_notified"] = timestamp
+        state[dedup_key] = entry
+        _save_escalations(state)
+        set_open_p0_escalations(len(state))
+    except Exception:  # noqa: BLE001, S110 - never let escalation bookkeeping take down the watchdog
+        pass
+
+
+def check_p0_escalations(
+    metrics: Metrics,
+    breaches: dict[str, bool],
+    cfg: WatchdogConfig,
+    notifier: Notifier,
+    quiet: bool = False,
+) -> list[str]:
+    """Sends a reminder for every tracked P0 incident whose breach is still
+    active and whose last notification is at least `p0_renotify_minutes`
+    old, and forgets incidents whose breach has recovered. Reminders reuse
+    the original diagnosis - no Claude call - and are suppressed (but not
+    lost) inside quiet hours. Returns a description of each reminder sent.
+
+    Called on every poll, after any new incident for that poll has been
+    handled, so a poll that already paged normally never also sends a
+    duplicate reminder."""
+    sent: list[str] = []
+    state = _load_escalations()
+    if not state:
+        set_open_p0_escalations(0)
+        return sent
+
+    now = _parse_iso(metrics.timestamp)
+    changed = False
+
+    for dedup_key in list(state):
+        entry = state[dedup_key]
+        keys = entry.get("keys", []) if isinstance(entry, dict) else []
+        if not keys or not any(breaches.get(k) for k in keys):
+            state.pop(dedup_key)  # recovered (or malformed) - stop tracking
+            changed = True
+            continue
+
+        renotify_minutes = cfg.p0_renotify_minutes
+        if not isinstance(renotify_minutes, int) or renotify_minutes <= 0 or now is None:
+            continue
+        if not notifier.configured or in_quiet_hours(metrics.timestamp, cfg.quiet_hours):
+            continue
+        max_reminders = cfg.p0_renotify_max if isinstance(cfg.p0_renotify_max, int) else 0
+        reminders = int(entry.get("reminders", 0))
+        if max_reminders > 0 and reminders >= max_reminders:
+            continue
+
+        reference = _parse_iso(entry.get("last_notified") or entry.get("first_seen", ""))
+        if reference is None or (now - reference).total_seconds() < renotify_minutes * 60:
+            continue
+
+        first_seen = _parse_iso(entry.get("first_seen", ""))
+        open_minutes = (now - first_seen).total_seconds() / 60 if first_seen else 0.0
+        reminders += 1
+        cap = f"/{max_reminders}" if max_reminders > 0 else ""
+        category = entry.get("category", "incident")
+        notifier.send_alert(
+            severity="P0",
+            title_text=f"{category} still unresolved (reminder {reminders}{cap})",
+            detail=(
+                f"P0 still unresolved after {open_minutes:.0f} min "
+                f"(first seen {entry.get('first_seen', 'unknown')}).\n"
+                f"Breached: {', '.join(keys)}\n"
+                f"Report: {entry.get('report', 'n/a')}"
+            ),
+            dedup_key=dedup_key,
+        )
+        entry["reminders"] = reminders
+        entry["last_notified"] = metrics.timestamp
+        changed = True
+        description = f"P0 reminder {reminders}{cap} sent for {dedup_key} ({open_minutes:.0f} min open)"
+        sent.append(description)
+        if not quiet:
+            print(f"  -> {description}")
+
+    if changed:
+        _save_escalations(state)
+    set_open_p0_escalations(len(state))
+    return sent
+
+
+# ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
 
@@ -736,29 +969,28 @@ def write_incident(
 # Main loop
 # ---------------------------------------------------------------------------
 
-def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_run: bool = False) -> Path | None:
-    """Run a single check. Returns the incident report path if one was triggered."""
-    metrics = collect_metrics(cfg)
-    breaches = metrics.breaches(cfg)
-    breached_any = any(breaches.values())
-    update_latest_metrics(metrics, breaches)
-    _maybe_update_baseline(cfg, metrics)
+def handle_incident(
+    cfg: WatchdogConfig,
+    notifier: Notifier,
+    metrics: Metrics,
+    breaches: dict[str, bool],
+    alert_keys: list[str],
+    open_incidents: dict[str, str],
+    diagnosis: dict[str, Any],
+    quiet: bool = False,
+    dry_run: bool = False,
+) -> Path:
+    """Everything that happens once a breach has been triaged: allow-listed
+    remediation, flapping bookkeeping, the report, PagerDuty dedup
+    tracking, quiet-hours / flapping notification suppression, the
+    "still ongoing after quiet hours" notice, and P0 escalation tracking.
 
-    open_incidents = _resolve_recovered_breaches(breaches, notifier, quiet=quiet)
-
-    if not quiet:
-        print(
-            f"[{metrics.timestamp}] cpu={metrics.cpu_percent:.1f}% "
-            f"mem={metrics.mem_percent:.1f}% disk={metrics.disk_percent:.1f}% "
-            f"failed_services={metrics.failed_services or 'none'} "
-            f"breach={breached_any}"
-        )
-
-    if not breached_any:
-        return None
-
-    diagnosis = triage_with_claude(metrics, breaches, cfg)
+    Shared by run_once() (cron / --once) and watch_forever() (the systemd
+    service) so both modes behave identically. Before 2.9.0 only run_once()
+    applied quiet hours and the flapping throttle, which meant the
+    long-running service silently ignored them."""
     severity = diagnosis.get("severity", "P2")
+    category = diagnosis.get("category", "unknown")
 
     performed = safe_remediate(diagnosis, cfg, dry_run=dry_run)
 
@@ -768,11 +1000,12 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     flap_info = {"is_flapping": False, "count": 1, "window_minutes": 0, "flap_threshold": 3}
     try:
         from monitor import flapping
-        flap_info = flapping.record_and_check(diagnosis.get("category", "unknown"), metrics.timestamp)
+        flap_info = flapping.record_and_check(category, metrics.timestamp)
     except Exception:
         pass
 
     report_path = write_incident(metrics, diagnosis, performed, flap_info=flap_info, cfg=cfg)
+    record_incident(severity)
 
     if dry_run:
         # Don't page anyone or open a PagerDuty incident for a test run - just
@@ -784,8 +1017,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
                 print(f"  {action}")
         return report_path
 
-    breached_keys = sorted(k for k, v in breaches.items() if v)
-    dedup_key = _record_open_incident(breached_keys, open_incidents)
+    dedup_key = _record_open_incident(alert_keys, open_incidents)
 
     # Two independent reasons to still write the report and index the
     # incident, but not send an outbound notification: (1) a category that
@@ -794,7 +1026,6 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     # (2) a configured quiet-hours window (e.g. a known nightly batch job).
     # Either one suppresses the page; the report and history.jsonl always
     # record every occurrence regardless.
-    category = diagnosis.get("category", "unknown")
     is_currently_quiet = in_quiet_hours(metrics.timestamp, cfg.quiet_hours)
     update_latest_metrics(metrics, breaches, is_flapping=flap_info["is_flapping"], in_quiet_hours=is_currently_quiet)
 
@@ -814,6 +1045,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     # quiet hours and this category was pending, this is that moment.
     pending_quiet = _load_pending_quiet_notices()
     resuming_after_quiet_hours = False
+    since = ""
     if is_currently_quiet:
         pending_quiet.setdefault(category, {"since": metrics.timestamp})
         _save_pending_quiet_notices(pending_quiet)
@@ -822,6 +1054,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
         since = pending_quiet.pop(category, {}).get("since", "an earlier quiet-hours window")
         _save_pending_quiet_notices(pending_quiet)
 
+    notified = False
     if notifier.configured and suppress_reason is None:
         detail = (
             f"{diagnosis.get('root_cause_hypothesis', 'See report for details.')}\n"
@@ -839,9 +1072,49 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
             detail=detail,
             dedup_key=dedup_key,
         )
+        notified = True
     elif notifier.configured and not quiet:
         print(f"  -> Notification suppressed ({suppress_reason} - see report)")
 
+    if severity == "P0":
+        _track_p0_escalation(
+            cfg, dedup_key, alert_keys, category, metrics.timestamp, notified, report_path,
+        )
+
+    return report_path
+
+
+def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_run: bool = False) -> Path | None:
+    """Run a single check. Returns the incident report path if one was triggered."""
+    metrics = collect_metrics(cfg)
+    breaches = metrics.breaches(cfg)
+    breached_any = any(breaches.values())
+    update_latest_metrics(metrics, breaches)
+    _maybe_update_baseline(cfg, metrics)
+
+    open_incidents = _resolve_recovered_breaches(breaches, notifier, quiet=quiet)
+
+    if not quiet:
+        print(
+            f"[{metrics.timestamp}] cpu={metrics.cpu_percent:.1f}% "
+            f"mem={metrics.mem_percent:.1f}% disk={metrics.disk_percent:.1f}% "
+            f"failed_services={metrics.failed_services or 'none'} "
+            f"breach={breached_any}"
+        )
+
+    if not breached_any:
+        if not dry_run:
+            check_p0_escalations(metrics, breaches, cfg, notifier, quiet=quiet)
+        return None
+
+    diagnosis = safe_triage(metrics, breaches, cfg)
+    breached_keys = sorted(k for k, v in breaches.items() if v)
+    report_path = handle_incident(
+        cfg, notifier, metrics, breaches, breached_keys, open_incidents, diagnosis,
+        quiet=quiet, dry_run=dry_run,
+    )
+    if not dry_run:
+        check_p0_escalations(metrics, breaches, cfg, notifier, quiet=quiet)
     return report_path
 
 
@@ -850,8 +1123,8 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
     last_incident_at: dict[str, float] = {}
     iterations = 0
 
-    print("Hermes Watchdog started. Observe-only" if not cfg.auto_remediate else
-          "Hermes Watchdog started. Auto-remediation ENABLED (allow-listed actions only)")
+    print(f"Hermes Watchdog {__version__} started. Observe-only" if not cfg.auto_remediate else
+          f"Hermes Watchdog {__version__} started. Auto-remediation ENABLED (allow-listed actions only)")
 
     while True:
         metrics = collect_metrics(cfg)
@@ -867,7 +1140,6 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
 
         open_incidents = _resolve_recovered_breaches(breaches, notifier)
 
-        fire = False
         fired_keys: list[str] = []
         for key, is_breached in breaches.items():
             if is_breached:
@@ -879,28 +1151,21 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
                 now = time.time()
                 cooled_down = now - last_incident_at.get(key, 0) > cfg.cooldown_minutes * 60
                 if cooled_down:
-                    fire = True
                     fired_keys.append(key)
                     last_incident_at[key] = now
                     consecutive[key] = 0
 
-        if fire:
-            diagnosis = triage_with_claude(metrics, breaches, cfg)
-            performed = safe_remediate(diagnosis, cfg)
-            report_path = write_incident(metrics, diagnosis, performed)
-            dedup_key = _record_open_incident(fired_keys, open_incidents)
+        if fired_keys:
+            diagnosis = safe_triage(metrics, breaches, cfg)
+            report_path = handle_incident(
+                cfg, notifier, metrics, breaches, fired_keys, open_incidents, diagnosis,
+            )
             print(f"  -> Incident written: {report_path}")
 
-            if notifier.configured:
-                notifier.send_alert(
-                    severity=diagnosis.get("severity", "P2"),
-                    title_text=diagnosis.get("category", "incident"),
-                    detail=(
-                        f"{diagnosis.get('root_cause_hypothesis', '')}\nReport: {report_path}"
-                        + (f"\nAuto-remediated: {', '.join(performed)}" if performed else "")
-                    ),
-                    dedup_key=dedup_key,
-                )
+        # Runs on every poll, not just ones that fired: the cooldown above
+        # deliberately stops a still-breaching P0 from re-triggering, and
+        # this is what makes sure it doesn't go quiet for the whole cooldown.
+        check_p0_escalations(metrics, breaches, cfg, notifier)
 
         iterations += 1
         if max_iterations is not None and iterations >= max_iterations:
@@ -912,8 +1177,17 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
 # CLI
 # ---------------------------------------------------------------------------
 
+def example_config_path() -> Path | None:
+    """Location of the annotated example config. It sits next to this
+    module both in a git checkout and in an installed wheel (it's declared
+    as package data in pyproject.toml), so pip users get it too."""
+    path = Path(__file__).resolve().parent / "watchdog_config.example.yaml"
+    return path if path.is_file() else None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Hermes Incident Commander - Standalone Watchdog")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", help="Path to a YAML config file")
     parser.add_argument("--once", action="store_true", help="Run a single check and exit (good for cron)")
     parser.add_argument("--auto-remediate", action="store_true", help="Opt in to safe, allow-listed auto-fixes")
@@ -924,7 +1198,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--metrics-port", type=int, default=None,
-        help="Serve Prometheus-format metrics on this port at /metrics (binds 127.0.0.1)",
+        help="Serve Prometheus-format metrics on this port at /metrics (binds 127.0.0.1 "
+             "unless --metrics-host says otherwise)",
+    )
+    parser.add_argument(
+        "--metrics-host", default="127.0.0.1",
+        help="Address for the /metrics server (default 127.0.0.1). Only change this inside a "
+             "container (use 0.0.0.0 there and publish the port to 127.0.0.1 on the host) or "
+             "behind a firewall - /metrics is read-only but unauthenticated.",
     )
     parser.add_argument(
         "--adaptive-thresholds", action="store_true",
@@ -941,6 +1222,11 @@ def main() -> None:
         help="Check the file passed to --config for typos and invalid allow-list entries, "
              "print what it would resolve to, and exit without starting the watchdog",
     )
+    parser.add_argument(
+        "--print-example-config", action="store_true",
+        help="Print the annotated example config (shipped inside the package) and exit - "
+             "e.g. `hermes-ic-watchdog --print-example-config > watchdog.yaml`",
+    )
     parser.add_argument("--cpu-threshold", type=float, default=None)
     parser.add_argument("--mem-threshold", type=float, default=None)
     parser.add_argument("--disk-threshold", type=float, default=None)
@@ -948,6 +1234,14 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=None, help="Poll interval in seconds")
     parser.add_argument("--no-notify", action="store_true", help="Disable Discord/Slack notifications")
     args = parser.parse_args()
+
+    if args.print_example_config:
+        example = example_config_path()
+        if example is None:
+            print("Error: the example config is missing from this installation.", file=sys.stderr)
+            sys.exit(1)
+        sys.stdout.write(example.read_text())
+        return
 
     if args.show_baseline:
         from monitor import baseline
@@ -1001,9 +1295,15 @@ def main() -> None:
         print("Error: psutil is required. Install with: pip install psutil", file=sys.stderr)
         sys.exit(1)
 
+    if not os.environ.get("ANTHROPIC_API_KEY") and not args.dry_run:
+        print(
+            "Note: ANTHROPIC_API_KEY is not set - incidents will still be detected, recorded and "
+            "notified, but with a rule-based diagnosis instead of Claude triage."
+        )
+
     if args.metrics_port:
-        start_metrics_server(args.metrics_port)
-        print(f"Prometheus metrics available at http://127.0.0.1:{args.metrics_port}/metrics")
+        start_metrics_server(args.metrics_port, host=args.metrics_host)
+        print(f"Prometheus metrics available at http://{args.metrics_host}:{args.metrics_port}/metrics")
 
     if args.dry_run:
         print("Running in DRY RUN mode: showing what --auto-remediate would do, changing nothing.")

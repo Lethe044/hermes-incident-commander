@@ -62,3 +62,42 @@ in tests).
 
 Please fill out the PR template checklist. Small, focused PRs are easier to
 review and merge quickly.
+
+## Releasing (maintainers)
+
+Everything after the GitHub Release is automated:
+
+1. Bump `version` in `pyproject.toml` **and** `__version__` in
+   `monitor/__init__.py` (a test fails if they differ), and add a
+   `## [X.Y.Z]` entry to `CHANGELOG.md` (a test fails if it's missing).
+2. Push to `main` and wait for the **CI** and **Docker** workflows to be
+   green.
+3. Publish a GitHub Release with tag `vX.Y.Z`. That triggers:
+   - `.github/workflows/publish.yml` - checks the tag matches
+     `pyproject.toml`, builds the sdist + wheel, smoke-tests the wheel in a
+     clean virtualenv, and uploads to PyPI.
+   - `.github/workflows/docker.yml` - builds and smoke-tests the image, then
+     pushes `ghcr.io/<owner>/hermes-incident-commander:X.Y.Z`, `:X.Y` and
+     `:latest` for linux/amd64 and linux/arm64.
+
+### One-time PyPI setup (Trusted Publishing)
+
+No PyPI API token is stored in the repository. Instead, before the first
+release, register this repository as a trusted publisher:
+
+1. Sign in at <https://pypi.org>, open *Your account > Publishing*, and
+   under *Add a new pending publisher* fill in:
+   - PyPI project name: `hermes-incident-commander`
+   - Owner: `Lethe044`, Repository: `hermes-incident-commander`
+   - Workflow name: `publish.yml`
+   - Environment name: `pypi`
+2. In the GitHub repository, create an environment named `pypi`
+   (*Settings > Environments > New environment*). Optionally add yourself
+   as a required reviewer so every upload needs a click.
+
+### One-time GHCR setup
+
+None needed to publish - the workflow uses its own `GITHUB_TOKEN`. After
+the first image is pushed, open the package on your GitHub profile
+(*Packages > hermes-incident-commander > Package settings*) and set its
+visibility to **Public** so `docker pull` works without logging in.

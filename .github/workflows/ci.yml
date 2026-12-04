@@ -36,6 +36,30 @@ jobs:
       - name: Run test suite
         run: pytest tests/ -v
 
+  package:
+    name: Package build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check --strict dist/*
+      - name: Install the wheel in a clean virtualenv and run every CLI
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-venv/bin/hermes-ic-watchdog --version
+          /tmp/wheel-venv/bin/hermes-ic-search --version
+          /tmp/wheel-venv/bin/hermes-ic-dashboard --version
+          /tmp/wheel-venv/bin/hermes-ic-watchdog --print-example-config > /tmp/example.yaml
+          /tmp/wheel-venv/bin/hermes-ic-watchdog --config /tmp/example.yaml --validate-config
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

@@ -20,11 +20,27 @@ a remote Prometheus server to scrape it.
 from __future__ import annotations
 
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 _latest: dict[str, Any] = {}
 _lock = threading.Lock()
+
+# Severities always exported by hermes_watchdog_incidents_total, even at 0,
+# so the series exist in Prometheus before the first incident (otherwise
+# rate()/increase() queries and Grafana panels show "No data" until then).
+_SEVERITIES = ("P0", "P1", "P2", "P3")
+_incident_counts: dict[str, int] = {sev: 0 for sev in _SEVERITIES}
+_open_p0_escalations = 0
+
+
+def _version() -> str:
+    try:
+        from monitor import __version__
+        return __version__
+    except Exception:  # noqa: BLE001 - a version label must never break /metrics
+        return "unknown"
 
 
 def update_latest_metrics(
@@ -43,6 +59,34 @@ def update_latest_metrics(
         _latest["breaches"] = dict(breaches)
         _latest["is_flapping"] = is_flapping
         _latest["in_quiet_hours"] = in_quiet_hours
+        _latest["last_check"] = time.time()
+
+
+def record_incident(severity: str) -> None:
+    """Increments hermes_watchdog_incidents_total{severity=...}. Called by
+    the watchdog once per incident report written (including dry runs and
+    incidents whose notification was suppressed - this counts incidents,
+    not pages). Unknown severities are counted under "unknown"."""
+    key = severity if severity in _SEVERITIES else "unknown"
+    with _lock:
+        _incident_counts[key] = _incident_counts.get(key, 0) + 1
+
+
+def set_open_p0_escalations(count: int) -> None:
+    """Publishes how many P0 incidents are currently tracked for reminder
+    notifications (see watchdog.check_p0_escalations)."""
+    global _open_p0_escalations
+    with _lock:
+        _open_p0_escalations = max(0, int(count))
+
+
+def reset_counters() -> None:
+    """Resets the in-process counters. Only meant for tests."""
+    global _open_p0_escalations
+    with _lock:
+        _incident_counts.clear()
+        _incident_counts.update({sev: 0 for sev in _SEVERITIES})
+        _open_p0_escalations = 0
 
 
 def render_prometheus_text() -> str:
@@ -53,6 +97,9 @@ def render_prometheus_text() -> str:
         breaches = dict(_latest.get("breaches", {}))
         is_flapping = _latest.get("is_flapping", False)
         in_quiet_hours = _latest.get("in_quiet_hours", False)
+        last_check = _latest.get("last_check")
+        incident_counts = dict(_incident_counts)
+        open_p0 = _open_p0_escalations
 
     if metrics is None:
         return "# Hermes Incident Commander watchdog has not completed a check yet\n"
@@ -82,7 +129,25 @@ def render_prometheus_text() -> str:
         "# HELP hermes_watchdog_in_quiet_hours Whether the watchdog is currently inside a configured quiet-hours window (1) or not (0)",
         "# TYPE hermes_watchdog_in_quiet_hours gauge",
         f"hermes_watchdog_in_quiet_hours {1 if in_quiet_hours else 0}",
+        "# HELP hermes_watchdog_incidents_total Incident reports written since the watchdog started, by severity",
+        "# TYPE hermes_watchdog_incidents_total counter",
     ])
+    for sev in sorted(incident_counts):
+        lines.append(f'hermes_watchdog_incidents_total{{severity="{sev}"}} {incident_counts[sev]}')
+    lines.extend([
+        "# HELP hermes_watchdog_p0_escalations_open P0 incidents still breaching and tracked for reminder notifications",
+        "# TYPE hermes_watchdog_p0_escalations_open gauge",
+        f"hermes_watchdog_p0_escalations_open {open_p0}",
+        "# HELP hermes_watchdog_build_info Watchdog version (always 1; the version is in the label)",
+        "# TYPE hermes_watchdog_build_info gauge",
+        f'hermes_watchdog_build_info{{version="{_version()}"}} 1',
+    ])
+    if last_check is not None:
+        lines.extend([
+            "# HELP hermes_watchdog_last_check_timestamp_seconds Unix time of the last completed check (alert if this goes stale)",
+            "# TYPE hermes_watchdog_last_check_timestamp_seconds gauge",
+            f"hermes_watchdog_last_check_timestamp_seconds {last_check:.3f}",
+        ])
     lines.append("")
     return "\n".join(lines)
 

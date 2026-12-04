@@ -2,6 +2,8 @@
 # =============================================================
 # Copy this file, edit it, and run:
 #   python -m monitor.watchdog --config monitor/watchdog_config.yaml
+# Installed from PyPI? Get a copy of this file with:
+#   hermes-ic-watchdog --print-example-config > watchdog.yaml
 #
 # Anything you don't set falls back to the defaults in monitor/watchdog.py.
 
@@ -45,3 +47,12 @@ model: "claude-sonnet-4-20250514"
 #   - start: "23:00"
 #     end: "05:00"
 #     days: [sat, sun]
+
+# Optional: P0 escalation / re-notify. If a P0 incident's breach is still
+# active this many minutes after the last notification about it, send a
+# reminder (same channels, same PagerDuty dedup_key, no new Claude call).
+# 0 disables it. p0_renotify_max caps reminders per incident (0 = no cap).
+# Reminders are held during quiet hours and stop as soon as the breach
+# recovers.
+# p0_renotify_minutes: 30
+# p0_renotify_max: 3

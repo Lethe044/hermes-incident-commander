@@ -1,0 +1,47 @@
+# Example: run the Hermes Incident Commander watchdog with Docker Compose.
+#
+#   cp docker-compose.example.yml docker-compose.yml
+#   cp .env.example .env    # fill in ANTHROPIC_API_KEY and any webhooks
+#   docker compose up -d
+#
+# What a container can and can't see (details in README.md "Docker"):
+# - CPU and memory come from /proc, which reports host-wide numbers.
+# - Disk usage needs the host filesystem mounted read-only (below) and
+#   --disk-path pointing at it.
+# - systemd services can't be watched or restarted from inside a
+#   container, so leave watched_services / restart_services empty here and
+#   use the systemd installer (scripts/install-watchdog.sh) for that.
+# - Never mount /var/run/docker.sock into this container.
+
+services:
+  watchdog:
+    image: ghcr.io/lethe044/hermes-incident-commander:latest
+    # build: .            # or build from a local checkout instead
+    restart: unless-stopped
+    env_file: .env
+    command:
+      - --metrics-host
+      - 0.0.0.0
+      - --metrics-port
+      - "9877"
+      - --disk-path
+      - /host
+      # - --config
+      # - /config/watchdog.yaml
+    volumes:
+      - hermes-data:/home/hermes/.hermes
+      - /:/host:ro
+      # - ./watchdog.yaml:/config/watchdog.yaml:ro
+    ports:
+      # Published on localhost only: /metrics is read-only but unauthenticated.
+      - "127.0.0.1:9877:9877"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  hermes-data:

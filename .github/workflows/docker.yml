@@ -1,0 +1,100 @@
+name: Docker
+
+# On every push/PR: build the image and smoke-test it (nothing is pushed).
+# On a published GitHub Release: build multi-arch (amd64 + arm64) and push
+# to GitHub Container Registry as ghcr.io/<owner>/hermes-incident-commander
+# with :X.Y.Z, :X.Y and :latest tags.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and smoke-test image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t hermes-incident-commander:ci .
+
+      - name: Version
+        run: docker run --rm hermes-incident-commander:ci --version
+
+      - name: Example config ships inside the image and validates
+        run: |
+          docker run --rm hermes-incident-commander:ci --print-example-config > example.yaml
+          docker run --rm -v "$PWD/example.yaml:/tmp/example.yaml:ro" \
+            hermes-incident-commander:ci --config /tmp/example.yaml --validate-config
+
+      - name: Runs as a non-root user
+        run: |
+          test "$(docker run --rm --entrypoint id hermes-incident-commander:ci -u)" != "0"
+
+      - name: Default command serves /metrics and becomes healthy
+        run: |
+          docker run -d --name hic -p 127.0.0.1:9877:9877 hermes-incident-commander:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:9877/metrics 2>/dev/null | grep -q '^hermes_watchdog_last_check_timestamp_seconds ' && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:9877/metrics | tee metrics.txt
+          grep -q '^hermes_watchdog_build_info' metrics.txt
+          grep -q '^hermes_watchdog_last_check_timestamp_seconds ' metrics.txt
+          # The image's own HEALTHCHECK must report healthy (first probe ~60s after start).
+          for i in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' hic)"
+            echo "health: ${status}"
+            [ "${status}" = "healthy" ] && break
+            sleep 5
+          done
+          if [ "${status}" != "healthy" ]; then docker logs hic; exit 1; fi
+          docker rm -f hic
+
+  publish:
+    name: Push multi-arch image to GHCR
+    needs: test
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/hermes-incident-commander
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -519,6 +519,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Hermes Incident Commander - local incident search (SQLite, no server)"
     )
+    from monitor import __version__
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--sync", action="store_true", help="(Re)build the index from history.jsonl")
     parser.add_argument("--search", metavar="QUERY", help="Search past incidents")
     parser.add_argument("--limit", type=int, default=10)

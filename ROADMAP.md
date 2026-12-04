@@ -19,20 +19,22 @@ the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
   Discord bot answer "have we seen X before?" by querying the SQLite index
   directly, instead of requiring shell access to the host. Needs Slack/Discord
   signature verification designed carefully before it's exposed to the network.
-- **Teams Adaptive Card support** - the built-in Teams channel sends a
-  classic MessageCard (the incoming-webhook connector format); Microsoft's
-  newer Workflows webhooks expect an Adaptive Card instead. Today that's
-  reachable via `GENERIC_WEBHOOK_URL` + a custom `GENERIC_WEBHOOK_TEMPLATE`,
-  but first-class support would save that setup step.
-- **P0 escalation / re-notify** - if a P0 stays unresolved for N minutes
-  (config value), send a follow-up notification instead of relying on the
-  next poll's own breach to naturally repeat the page - similar in spirit
-  to the quiet-hours "still ongoing" notice, but for any P0, not just ones
-  that started during quiet hours.
-- **Update `docs/assets/grafana-dashboard.json`** - it has CPU/memory/disk
-  gauges and a breach timeline; add panels for the `hermes_watchdog_flapping`
-  and `hermes_watchdog_in_quiet_hours` gauges added in this release so the
-  importable dashboard covers everything `/metrics` now exposes.
+- **Per-category notification routing** - e.g. send `disk` incidents only
+  to Slack and P0s to PagerDuty + Teams, instead of every alert to every
+  configured channel. Needs a config shape that stays readable and a
+  `--validate-config` check for it.
+- **Rename the top-level `monitor`/`demo`/`environments` packages** under a
+  single `hermes_incident_commander` namespace. They're generic names to
+  install into a shared site-packages now that the project is on PyPI.
+  Breaking change for anyone importing them directly, so it needs a
+  deprecation path (re-export shims for at least one minor release).
+- **Container-aware metrics** - inside Docker, `psutil` reports host-wide
+  CPU/memory from `/proc`. An option to read the container's own cgroup
+  limits/usage instead would make the image useful for watching a single
+  container, not just the host.
+- **`hermes-ic` umbrella command** - one entry point with subcommands
+  (`hermes-ic watch`, `hermes-ic search`, `hermes-ic dashboard`) alongside
+  the existing `hermes-ic-*` scripts.
 
 ## Explicitly out of scope (for now)
 

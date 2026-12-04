@@ -1,4 +1,4 @@
-# Hermes Incident Commander — Dependencies
+# Hermes Incident Commander - Dependencies
 # ==========================================
 
 # ── Core (required) ─────────────────────────────────────────────────────────

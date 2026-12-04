@@ -14,11 +14,14 @@ URLs or routing keys to source control):
     export PAGERDUTY_ROUTING_KEY="..."   # PagerDuty Events API v2 integration key
     export GENERIC_WEBHOOK_URL="..."     # any endpoint that accepts a JSON POST
 
-Teams sends a MessageCard (the classic incoming-webhook connector format),
-colored by severity (red/orange/yellow/blue for P0-P3). If your Teams
-channel only has the newer Workflows webhook (which expects Adaptive Cards,
-not MessageCard), use GENERIC_WEBHOOK_URL with a GENERIC_WEBHOOK_TEMPLATE
-shaped for it instead - see below.
+Teams sends a MessageCard (the classic incoming-webhook connector format)
+by default, colored by severity (red/orange/yellow/blue for P0-P3). If your
+Teams channel uses the newer Workflows ("Post to a channel when a webhook
+request is received") webhook, which expects an Adaptive Card instead, set:
+
+    export TEAMS_WEBHOOK_FORMAT=adaptive    # default: messagecard
+
+An unrecognized TEAMS_WEBHOOK_FORMAT value falls back to messagecard.
 
 The generic webhook is for anything without first-class support here
 (Opsgenie, a custom internal tool, etc.) -
@@ -74,6 +77,18 @@ _TEAMS_COLOR_BY_SEVERITY = {
     "P3": "58A6FF",
 }
 
+# Adaptive Cards can't take arbitrary hex colors - TextBlock.color is one
+# of a fixed set of semantic names - so this is the closest equivalent of
+# the MessageCard palette above.
+_ADAPTIVE_COLOR_BY_SEVERITY = {
+    "P0": "Attention",
+    "P1": "Attention",
+    "P2": "Warning",
+    "P3": "Accent",
+}
+
+TEAMS_FORMATS = ("messagecard", "adaptive")
+
 
 @dataclass
 class NotifyResult:
@@ -96,6 +111,7 @@ class Notifier:
         pagerduty_routing_key: str | None = None,
         generic_webhook_url: str | None = None,
         generic_webhook_template: str | None = None,
+        teams_webhook_format: str | None = None,
         timeout: int = 10,
         max_retries: int = 2,
         backoff_seconds: float = 0.5,
@@ -108,6 +124,10 @@ class Notifier:
         self.generic_webhook_template = generic_webhook_template or os.environ.get(
             "GENERIC_WEBHOOK_TEMPLATE"
         )
+        teams_format = (
+            teams_webhook_format or os.environ.get("TEAMS_WEBHOOK_FORMAT") or "messagecard"
+        ).strip().lower()
+        self.teams_webhook_format = teams_format if teams_format in TEAMS_FORMATS else "messagecard"
         self.timeout = timeout
         # A transient blip (DNS hiccup, 502 from Discord, a dropped
         # connection) shouldn't mean a real P0 page never goes out. Retries
@@ -178,21 +198,62 @@ class Notifier:
             results.append(self._post_json(self.slack_webhook_url, {"text": text[:3800]}))
 
         if self.teams_webhook_url:
-            color = _TEAMS_COLOR_BY_SEVERITY.get(severity or "", "808080")
-            results.append(self._post_json(self.teams_webhook_url, {
-                "@type": "MessageCard",
-                "@context": "http://schema.org/extensions",
-                "summary": title or "Hermes Incident Commander",
-                "themeColor": color,
-                "title": title or "Hermes Incident Commander",
-                "text": message,
-            }))
+            results.append(self._post_json(
+                self.teams_webhook_url, self._render_teams_payload(title, message, severity)
+            ))
 
         if self.generic_webhook_url:
             payload = self._render_generic_webhook_payload(title, message, severity)
             results.append(self._post_json(self.generic_webhook_url, payload))
 
         return results
+
+    def _render_teams_payload(
+        self, title: str | None, message: str, severity: str | None
+    ) -> dict[str, Any]:
+        """Builds the Teams body in the configured format: a classic
+        MessageCard (incoming-webhook connectors) or an Adaptive Card
+        wrapped in the {"type": "message", "attachments": [...]} envelope
+        that Teams Workflows webhooks expect."""
+        heading = title or "Hermes Incident Commander"
+        if self.teams_webhook_format == "adaptive":
+            body: list[dict[str, Any]] = [
+                {
+                    "type": "TextBlock",
+                    "text": heading,
+                    "weight": "Bolder",
+                    "size": "Medium",
+                    "wrap": True,
+                    "color": _ADAPTIVE_COLOR_BY_SEVERITY.get(severity or "", "Default"),
+                },
+                {"type": "TextBlock", "text": message, "wrap": True},
+            ]
+            facts = [{"title": "Source", "value": "hermes-incident-commander"}]
+            if severity:
+                facts.insert(0, {"title": "Severity", "value": severity})
+            body.append({"type": "FactSet", "facts": facts})
+            return {
+                "type": "message",
+                "attachments": [{
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "contentUrl": None,
+                    "content": {
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "type": "AdaptiveCard",
+                        "version": "1.4",
+                        "body": body,
+                    },
+                }],
+            }
+
+        return {
+            "@type": "MessageCard",
+            "@context": "http://schema.org/extensions",
+            "summary": heading,
+            "themeColor": _TEAMS_COLOR_BY_SEVERITY.get(severity or "", "808080"),
+            "title": heading,
+            "text": message,
+        }
 
     def _render_generic_webhook_payload(
         self, title: str | None, message: str, severity: str | None

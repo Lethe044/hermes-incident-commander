@@ -947,6 +947,7 @@ class TestRunOnceAndPagerDutyResolve:
         monkeypatch.setattr(wd, "HISTORY_LOG", tmp_path / "history.jsonl")
         monkeypatch.setattr(wd, "OPEN_INCIDENTS_FILE", tmp_path / "open_pagerduty_incidents.json")
         monkeypatch.setattr(wd, "PENDING_QUIET_FILE", tmp_path / "pending_quiet_notifications.json")
+        monkeypatch.setattr(wd, "ESCALATION_FILE", tmp_path / "p0_escalations.json")
         # write_incident() also calls into monitor.flapping (always) and
         # monitor.incident_db (to keep the search index in sync) - these
         # are separate modules with their own home-directory-derived
@@ -2418,3 +2419,659 @@ class TestDashboardCSVDownload:
         result = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
         assert "ok" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers for the 2.9.0 watchdog tests
+# ---------------------------------------------------------------------------
+
+def _isolate_watchdog_paths(monkeypatch, tmp_path):
+    """Points every home-directory-derived path the watchdog touches at
+    tmp_path, so these tests can never write into a real ~/.hermes."""
+    import monitor.flapping as flapping_mod
+    import monitor.incident_db as idb
+    import monitor.watchdog as wd
+    monkeypatch.setattr(wd, "INCIDENT_DIR", tmp_path)
+    monkeypatch.setattr(wd, "HISTORY_LOG", tmp_path / "history.jsonl")
+    monkeypatch.setattr(wd, "OPEN_INCIDENTS_FILE", tmp_path / "open_pagerduty_incidents.json")
+    monkeypatch.setattr(wd, "PENDING_QUIET_FILE", tmp_path / "pending_quiet_notifications.json")
+    monkeypatch.setattr(wd, "ESCALATION_FILE", tmp_path / "p0_escalations.json")
+    monkeypatch.setattr(flapping_mod, "FREQUENCY_FILE", tmp_path / "incident_frequency.json")
+    monkeypatch.setattr(idb, "INCIDENT_DIR", tmp_path)
+    monkeypatch.setattr(idb, "HISTORY_LOG", tmp_path / "history.jsonl")
+    monkeypatch.setattr(idb, "DB_PATH", tmp_path / "incidents.db")
+    return wd
+
+
+def _metrics_at(timestamp, cpu=99.0):
+    return Metrics(timestamp=timestamp, cpu_percent=cpu, mem_percent=10, disk_percent=10, failed_services=[])
+
+
+_NOT_FLAPPING = {"category": "cpu", "count": 1, "window_minutes": 60, "flap_threshold": 3, "is_flapping": False}
+_STILL_FLAPPING = {"category": "cpu", "count": 5, "window_minutes": 60, "flap_threshold": 3, "is_flapping": True}
+
+_P0_DIAGNOSIS = {
+    "severity": "P0",
+    "category": "cpu",
+    "root_cause_hypothesis": "runaway process pinning every core",
+    "recommended_actions": [],
+    "report_markdown": "# Fake P0 report",
+}
+_P1_DIAGNOSIS = dict(_P0_DIAGNOSIS, severity="P1")
+
+
+# ---------------------------------------------------------------------------
+# watch_forever() now shares run_once()'s incident handling (2.9.0 fix)
+# ---------------------------------------------------------------------------
+
+class TestWatchForeverParity:
+    """Before 2.9.0, quiet hours, the flapping notification throttle and
+    the "still ongoing after quiet hours" notice only existed in
+    run_once(). The systemd service runs watch_forever(), so those
+    features silently did nothing for anyone using the installer."""
+
+    def _run(self, wd, cfg, notifier, metrics_seq, flap_info=_NOT_FLAPPING, diagnosis=_P1_DIAGNOSIS):
+        with patch.object(wd, "collect_metrics", side_effect=list(metrics_seq)), \
+             patch.object(wd, "triage_with_claude", return_value=diagnosis), \
+             patch("monitor.flapping.record_and_check", return_value=flap_info), \
+             patch.object(wd.time, "sleep"), \
+             patch.object(notifier, "send_alert") as mock_send_alert:
+            wd.watch_forever(cfg, notifier, max_iterations=len(metrics_seq))
+        return mock_send_alert
+
+    def test_quiet_hours_suppress_notification_in_watch_mode(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=1,
+                             quiet_hours=[{"start": "02:00", "end": "04:00"}])
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        mock_send = self._run(wd, cfg, notifier, [_metrics_at("2026-01-01T03:00:00+00:00")])
+        mock_send.assert_not_called()
+        assert list(tmp_path.glob("*-cpu.md")), "report must still be written"
+
+    def test_outside_quiet_hours_notifies_in_watch_mode(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=1,
+                             quiet_hours=[{"start": "02:00", "end": "04:00"}])
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        mock_send = self._run(wd, cfg, notifier, [_metrics_at("2026-01-01T10:00:00+00:00")])
+        mock_send.assert_called_once()
+        assert mock_send.call_args.kwargs["dedup_key"] == "hermes-ic-cpu"
+
+    def test_flapping_throttle_applies_in_watch_mode(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=1)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        mock_send = self._run(wd, cfg, notifier, [_metrics_at("2026-01-01T10:00:00+00:00")],
+                              flap_info=_STILL_FLAPPING)
+        mock_send.assert_not_called()
+
+    def test_still_ongoing_notice_after_quiet_hours_in_watch_mode(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=1, cooldown_minutes=0,
+                             quiet_hours=[{"start": "02:00", "end": "04:00"}])
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        mock_send = self._run(wd, cfg, notifier, [
+            _metrics_at("2026-01-01T03:00:00+00:00"),
+            _metrics_at("2026-01-01T04:30:00+00:00"),
+        ])
+        mock_send.assert_called_once()
+        assert "quiet hours" in mock_send.call_args.kwargs["detail"].lower()
+        assert json.loads(wd.PENDING_QUIET_FILE.read_text()) == {}
+
+    def test_flapping_report_in_watch_mode_includes_threshold_suggestion(self, tmp_path, monkeypatch):
+        """watch_forever() used to call write_incident() without `cfg`, so
+        flapping reports from the service never got a suggested threshold."""
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=1, cpu_threshold=80)
+        notifier = Notifier()
+        self._run(wd, cfg, notifier, [_metrics_at("2026-01-01T10:00:00+00:00")], flap_info=_STILL_FLAPPING)
+        report = next(tmp_path.glob("*-cpu.md")).read_text()
+        assert "Suggested fix" in report
+
+    def test_breach_below_consecutive_requirement_does_not_fire(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=3)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(wd, "triage_with_claude") as mock_triage:
+            mock_send = self._run(wd, cfg, notifier, [
+                _metrics_at("2026-01-01T10:00:00+00:00"),
+                _metrics_at("2026-01-01T10:01:00+00:00"),
+            ])
+        mock_send.assert_not_called()
+        mock_triage.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# P0 escalation / re-notify
+# ---------------------------------------------------------------------------
+
+class TestP0Escalation:
+
+    def _seed(self, wd, **overrides):
+        entry = {
+            "keys": ["cpu"], "category": "cpu",
+            "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00",
+            "reminders": 0, "report": "/tmp/r.md",
+        }
+        entry.update(overrides)
+        wd._save_escalations({"hermes-ic-cpu": entry})
+
+    def test_disabled_by_default_tracks_nothing(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert"):
+            wd.run_once(WatchdogConfig(), notifier, quiet=True)
+        assert not wd.ESCALATION_FILE.exists()
+
+    def test_p0_is_tracked_when_enabled(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(p0_renotify_minutes=15)
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            wd.run_once(cfg, notifier, quiet=True)
+        mock_send.assert_called_once()  # the normal page, no reminder yet
+        state = json.loads(wd.ESCALATION_FILE.read_text())
+        assert state["hermes-ic-cpu"]["keys"] == ["cpu"]
+        assert state["hermes-ic-cpu"]["last_notified"] == "2026-01-01T10:00:00+00:00"
+        assert state["hermes-ic-cpu"]["reminders"] == 0
+
+    def test_non_p0_is_not_tracked(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert"):
+            wd.run_once(WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True)
+        assert not wd.ESCALATION_FILE.exists()
+
+    def test_reminder_sent_once_interval_has_passed(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(p0_renotify_minutes=15)
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(
+                _metrics_at("2026-01-01T10:20:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True,
+            )
+        assert len(sent) == 1
+        kwargs = mock_send.call_args.kwargs
+        assert kwargs["severity"] == "P0"
+        assert kwargs["dedup_key"] == "hermes-ic-cpu"
+        assert "reminder 1" in kwargs["title_text"]
+        assert "20 min" in kwargs["detail"]
+        state = json.loads(wd.ESCALATION_FILE.read_text())["hermes-ic-cpu"]
+        assert state["reminders"] == 1
+        assert state["last_notified"] == "2026-01-01T10:20:00+00:00"
+
+    def test_no_reminder_before_interval(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(
+                _metrics_at("2026-01-01T10:10:00+00:00"), {"cpu": True},
+                WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True,
+            )
+        assert sent == []
+        mock_send.assert_not_called()
+
+    def test_reminder_cap_is_respected(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd, reminders=2)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(
+                _metrics_at("2026-01-01T12:00:00+00:00"), {"cpu": True},
+                WatchdogConfig(p0_renotify_minutes=15, p0_renotify_max=2), notifier, quiet=True,
+            )
+        assert sent == []
+        mock_send.assert_not_called()
+
+    def test_capped_reminder_title_shows_progress(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd, reminders=1)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(
+                _metrics_at("2026-01-01T12:00:00+00:00"), {"cpu": True},
+                WatchdogConfig(p0_renotify_minutes=15, p0_renotify_max=3), notifier, quiet=True,
+            )
+        assert "reminder 2/3" in mock_send.call_args.kwargs["title_text"]
+
+    def test_recovery_stops_tracking(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(
+                _metrics_at("2026-01-01T11:00:00+00:00", cpu=10.0), {"cpu": False},
+                WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True,
+            )
+        mock_send.assert_not_called()
+        assert json.loads(wd.ESCALATION_FILE.read_text()) == {}
+
+    def test_recovered_poll_in_run_once_clears_tracking(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T11:00:00+00:00", cpu=10.0)), \
+             patch.object(notifier, "resolve_pagerduty_event"):
+            assert wd.run_once(WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True) is None
+        assert json.loads(wd.ESCALATION_FILE.read_text()) == {}
+
+    def test_quiet_hours_hold_reminders(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd, first_seen="2026-01-01T01:00:00+00:00", last_notified="2026-01-01T01:00:00+00:00")
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(p0_renotify_minutes=15, quiet_hours=[{"start": "02:00", "end": "04:00"}])
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(_metrics_at("2026-01-01T03:00:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True)
+        mock_send.assert_not_called()
+        # still tracked, so a reminder goes out once the window closes
+        assert "hermes-ic-cpu" in json.loads(wd.ESCALATION_FILE.read_text())
+        with patch.object(notifier, "send_alert") as mock_send_after:
+            wd.check_p0_escalations(_metrics_at("2026-01-01T04:05:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True)
+        mock_send_after.assert_called_once()
+
+    def test_unconfigured_notifier_sends_nothing(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd)
+        notifier = Notifier()
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(
+                _metrics_at("2026-01-01T12:00:00+00:00"), {"cpu": True},
+                WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True,
+            )
+        assert sent == []
+        mock_send.assert_not_called()
+
+    def test_unparseable_timestamp_never_raises(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._seed(wd)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(
+                _metrics_at("not-a-timestamp"), {"cpu": True},
+                WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True,
+            )
+        assert sent == []
+        mock_send.assert_not_called()
+
+    def test_flapping_suppressed_p0_still_gets_reminder_in_run_once(self, tmp_path, monkeypatch):
+        """A P0 whose repeat pages are throttled as flapping must not go
+        silent forever - the reminder is what still reaches a human."""
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(p0_renotify_minutes=15)
+        with patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS), \
+             patch.object(notifier, "send_alert") as mock_send:
+            with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+                 patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING):
+                wd.run_once(cfg, notifier, quiet=True)
+            with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:20:00+00:00")), \
+                 patch("monitor.flapping.record_and_check", return_value=_STILL_FLAPPING):
+                wd.run_once(cfg, notifier, quiet=True)
+        assert mock_send.call_count == 2
+        assert "reminder 1" in mock_send.call_args_list[1].kwargs["title_text"]
+
+    def test_normal_page_on_same_poll_prevents_duplicate_reminder(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(p0_renotify_minutes=15)
+        with patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            for ts in ("2026-01-01T10:00:00+00:00", "2026-01-01T10:20:00+00:00"):
+                with patch.object(wd, "collect_metrics", return_value=_metrics_at(ts)):
+                    wd.run_once(cfg, notifier, quiet=True)
+        # two normal pages, zero reminders
+        assert mock_send.call_count == 2
+        assert all("reminder" not in c.kwargs["title_text"] for c in mock_send.call_args_list)
+
+    def test_watch_forever_reminds_during_cooldown(self, tmp_path, monkeypatch):
+        """In watch mode the cooldown stops a still-breaching P0 from
+        re-firing; the reminder is what keeps it from going quiet."""
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(consecutive_breaches_required=1, cooldown_minutes=60, p0_renotify_minutes=15)
+        seq = [_metrics_at("2026-01-01T10:00:00+00:00"), _metrics_at("2026-01-01T10:16:00+00:00")]
+        with patch.object(wd, "collect_metrics", side_effect=seq), \
+             patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS) as mock_triage, \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(wd.time, "sleep"), \
+             patch.object(notifier, "send_alert") as mock_send:
+            wd.watch_forever(cfg, notifier, max_iterations=2)
+        assert mock_triage.call_count == 1  # reminder reuses the diagnosis
+        assert mock_send.call_count == 2
+        assert "reminder 1" in mock_send.call_args_list[1].kwargs["title_text"]
+
+    def test_validate_config_rejects_negative_renotify(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("p0_renotify_minutes: -5\np0_renotify_max: two\n")
+        errors, _ = validate_config(str(p))
+        assert any("p0_renotify_minutes" in e for e in errors)
+        assert any("p0_renotify_max" in e for e in errors)
+
+    def test_validate_config_warns_when_renotify_shorter_than_poll(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("p0_renotify_minutes: 1\npoll_interval_seconds: 300\n")
+        errors, warnings = validate_config(str(p))
+        assert errors == []
+        assert any("p0_renotify_minutes" in w for w in warnings)
+
+    def test_validate_config_accepts_valid_renotify(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("p0_renotify_minutes: 30\np0_renotify_max: 3\n")
+        errors, warnings = validate_config(str(p))
+        assert errors == []
+        assert not any("p0_renotify" in w for w in warnings)
+
+
+# ---------------------------------------------------------------------------
+# Microsoft Teams Adaptive Card format
+# ---------------------------------------------------------------------------
+
+class TestTeamsAdaptiveCard:
+
+    URL = "https://example.logic.azure.com/workflows/abc"
+
+    def _sent_payload(self, mock_urlopen):
+        return json.loads(mock_urlopen.call_args[0][0].data.decode("utf-8"))
+
+    def _ok(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.status = 202
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+    def test_default_format_is_messagecard(self, monkeypatch):
+        monkeypatch.delenv("TEAMS_WEBHOOK_FORMAT", raising=False)
+        assert Notifier(teams_webhook_url=self.URL).teams_webhook_format == "messagecard"
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_adaptive_payload_shape(self, mock_urlopen):
+        self._ok(mock_urlopen)
+        notifier = Notifier(teams_webhook_url=self.URL, teams_webhook_format="adaptive")
+        results = notifier.send("disk full on /var", title="P1 - disk", severity="P1")
+        assert results[0].ok is True
+        payload = self._sent_payload(mock_urlopen)
+        assert payload["type"] == "message"
+        attachment = payload["attachments"][0]
+        assert attachment["contentType"] == "application/vnd.microsoft.card.adaptive"
+        card = attachment["content"]
+        assert card["type"] == "AdaptiveCard"
+        assert card["version"] == "1.4"
+        assert card["body"][0]["text"] == "P1 - disk"
+        assert card["body"][0]["color"] == "Attention"
+        assert card["body"][1]["text"] == "disk full on /var"
+        facts = {f["title"]: f["value"] for f in card["body"][2]["facts"]}
+        assert facts["Severity"] == "P1"
+        assert "@type" not in payload
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_adaptive_color_by_severity_and_unset(self, mock_urlopen):
+        self._ok(mock_urlopen)
+        notifier = Notifier(teams_webhook_url=self.URL, teams_webhook_format="adaptive")
+        expected = {"P0": "Attention", "P2": "Warning", "P3": "Accent", None: "Default"}
+        for severity, color in expected.items():
+            notifier.send("x", title="t", severity=severity)
+            card = self._sent_payload(mock_urlopen)["attachments"][0]["content"]
+            assert card["body"][0]["color"] == color
+            facts = {f["title"] for f in card["body"][2]["facts"]}
+            assert ("Severity" in facts) == (severity is not None)
+
+    def test_format_from_env_is_case_insensitive(self, monkeypatch):
+        monkeypatch.setenv("TEAMS_WEBHOOK_FORMAT", "  Adaptive ")
+        assert Notifier(teams_webhook_url=self.URL).teams_webhook_format == "adaptive"
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_unknown_format_falls_back_to_messagecard(self, mock_urlopen, monkeypatch):
+        self._ok(mock_urlopen)
+        monkeypatch.setenv("TEAMS_WEBHOOK_FORMAT", "carrier-pigeon")
+        notifier = Notifier(teams_webhook_url=self.URL)
+        assert notifier.teams_webhook_format == "messagecard"
+        notifier.send("x", title="t", severity="P0")
+        assert self._sent_payload(mock_urlopen)["@type"] == "MessageCard"
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_adaptive_message_with_quotes_and_newlines_is_valid_json(self, mock_urlopen):
+        self._ok(mock_urlopen)
+        notifier = Notifier(teams_webhook_url=self.URL, teams_webhook_format="adaptive")
+        message = 'line one\nline "two" with {braces}'
+        notifier.send(message, title="t", severity="P2")
+        card = self._sent_payload(mock_urlopen)["attachments"][0]["content"]
+        assert card["body"][1]["text"] == message
+
+
+# ---------------------------------------------------------------------------
+# Version + new Prometheus metrics
+# ---------------------------------------------------------------------------
+
+class TestVersion:
+
+    def _pyproject_version(self):
+        import re as _re
+        text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+        match = _re.search(r'^version\s*=\s*"([^"]+)"', text, _re.MULTILINE)
+        assert match, "pyproject.toml has no version"
+        return match.group(1)
+
+    def test_package_version_matches_pyproject(self):
+        from monitor import __version__
+        assert __version__ == self._pyproject_version()
+
+    def test_changelog_has_an_entry_for_current_version(self):
+        from monitor import __version__
+        changelog = (Path(__file__).parent.parent / "CHANGELOG.md").read_text()
+        assert f"## [{__version__}]" in changelog
+
+    def test_watchdog_cli_version_flag(self, capsys):
+        import monitor.watchdog as wd
+        from monitor import __version__
+        with patch.object(sys, "argv", ["hermes-ic-watchdog", "--version"]):
+            with pytest_raises_systemexit() as ctx:
+                wd.main()
+        assert ctx.code == 0
+        assert __version__ in capsys.readouterr().out
+
+    def test_incident_db_and_dashboard_cli_version_flag(self, capsys):
+        import monitor.dashboard as dash
+        import monitor.incident_db as idb
+        from monitor import __version__
+        for module in (idb, dash):
+            with patch.object(sys, "argv", ["prog", "--version"]):
+                with pytest_raises_systemexit() as ctx:
+                    module.main()
+            assert ctx.code == 0
+            assert __version__ in capsys.readouterr().out
+
+
+class TestPrometheusNewMetrics:
+
+    def _populate(self, pe):
+        metrics = Metrics(timestamp="t", cpu_percent=10.0, mem_percent=10.0, disk_percent=10.0, failed_services=[])
+        pe.update_latest_metrics(metrics, {"cpu": False, "mem": False, "disk": False, "service": False})
+
+    def test_incidents_total_counts_by_severity_with_zero_series(self):
+        from monitor import prometheus_exporter as pe
+        pe.reset_counters()
+        self._populate(pe)
+        pe.record_incident("P1")
+        pe.record_incident("P1")
+        pe.record_incident("weird")
+        text = pe.render_prometheus_text()
+        assert "# TYPE hermes_watchdog_incidents_total counter" in text
+        assert 'hermes_watchdog_incidents_total{severity="P1"} 2' in text
+        assert 'hermes_watchdog_incidents_total{severity="P0"} 0' in text
+        assert 'hermes_watchdog_incidents_total{severity="unknown"} 1' in text
+        pe.reset_counters()
+
+    def test_build_info_and_last_check(self):
+        import time as _time
+
+        from monitor import __version__
+        from monitor import prometheus_exporter as pe
+        before = _time.time()
+        self._populate(pe)
+        text = pe.render_prometheus_text()
+        assert f'hermes_watchdog_build_info{{version="{__version__}"}} 1' in text
+        line = next(x for x in text.splitlines() if x.startswith("hermes_watchdog_last_check_timestamp_seconds "))
+        assert float(line.split()[1]) >= before - 1
+
+    def test_open_p0_escalations_gauge(self):
+        from monitor import prometheus_exporter as pe
+        pe.reset_counters()
+        self._populate(pe)
+        pe.set_open_p0_escalations(2)
+        assert "hermes_watchdog_p0_escalations_open 2" in pe.render_prometheus_text()
+        pe.set_open_p0_escalations(-3)
+        assert "hermes_watchdog_p0_escalations_open 0" in pe.render_prometheus_text()
+        pe.reset_counters()
+
+    def test_run_once_increments_incident_counter(self, tmp_path, monkeypatch):
+        from monitor import prometheus_exporter as pe
+        pe.reset_counters()
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING):
+            wd.run_once(WatchdogConfig(), Notifier(), quiet=True, dry_run=True)
+        assert 'hermes_watchdog_incidents_total{severity="P0"} 1' in pe.render_prometheus_text()
+        pe.reset_counters()
+
+    def test_every_metric_in_grafana_dashboard_is_exported(self):
+        """The importable Grafana dashboard must never reference a metric
+        name the exporter doesn't actually serve."""
+        import re as _re
+
+        from monitor import prometheus_exporter as pe
+        self._populate(pe)
+        exported = set(_re.findall(r"^(hermes_watchdog_\w+)", pe.render_prometheus_text(), _re.MULTILINE))
+        dashboard = json.loads(
+            (Path(__file__).parent.parent / "docs" / "assets" / "grafana-dashboard.json").read_text()
+        )
+        referenced = set()
+        for panel in dashboard["panels"]:
+            for target in panel.get("targets", []):
+                referenced |= set(_re.findall(r"hermes_watchdog_\w+", target["expr"]))
+        assert referenced, "dashboard references no metrics"
+        assert referenced <= exported, f"not exported: {sorted(referenced - exported)}"
+        for name in ("hermes_watchdog_flapping", "hermes_watchdog_in_quiet_hours",
+                     "hermes_watchdog_incidents_total", "hermes_watchdog_p0_escalations_open",
+                     "hermes_watchdog_last_check_timestamp_seconds"):
+            assert name in referenced, f"{name} has no Grafana panel"
+
+
+# ---------------------------------------------------------------------------
+# Triage failure no longer crashes the watchdog (2.9.0)
+# ---------------------------------------------------------------------------
+
+class TestTriageFallback:
+
+    def test_fallback_severity_and_category_mapping(self):
+        from monitor.watchdog import fallback_diagnosis
+        m = Metrics(timestamp="t", cpu_percent=99, mem_percent=95, disk_percent=10, failed_services=["nginx"])
+        d = fallback_diagnosis(m, {"cpu": True, "mem": True, "disk": False, "service": True}, "boom")
+        assert d["severity"] == "P1"
+        assert d["category"] == "service"
+        assert d["recommended_actions"] == []
+        assert d["triage_fallback"] is True
+        assert "boom" in d["root_cause_hypothesis"]
+
+        d2 = fallback_diagnosis(m, {"cpu": False, "mem": True, "disk": False, "service": False}, "x")
+        assert (d2["severity"], d2["category"]) == ("P2", "memory")
+
+    def test_run_once_without_api_key_still_records_and_notifies(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            report = wd.run_once(WatchdogConfig(), notifier, quiet=True)
+        assert report is not None and "rule-based fallback" in report.read_text()
+        mock_send.assert_called_once()
+        assert "triage unavailable" in mock_send.call_args.kwargs["detail"]
+        assert mock_send.call_args.kwargs["severity"] == "P2"
+
+    def test_fallback_never_auto_remediates(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(auto_remediate=True, remediation_allowlist={
+            "restart_services": ["nginx"], "clean_log_dirs": [str(tmp_path)], "max_log_age_days": 0,
+        })
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", side_effect=RuntimeError("API down")), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(wd.subprocess, "run") as mock_run:
+            report = wd.run_once(cfg, Notifier(), quiet=True)
+        mock_run.assert_not_called()
+        assert "None (observe-only mode" in report.read_text()
+
+    def test_watch_forever_survives_triage_exceptions(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(consecutive_breaches_required=1, cooldown_minutes=0)
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        seq = [_metrics_at("2026-01-01T10:00:00+00:00"), _metrics_at("2026-01-01T10:01:00+00:00")]
+        with patch.object(wd, "collect_metrics", side_effect=seq), \
+             patch.object(wd, "triage_with_claude", side_effect=ConnectionError("network unreachable")), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(wd.time, "sleep"), \
+             patch.object(notifier, "send_alert") as mock_send:
+            wd.watch_forever(cfg, notifier, max_iterations=2)
+        assert mock_send.call_count == 2
+        assert "ConnectionError" in mock_send.call_args.kwargs["detail"]
+
+    def test_successful_triage_is_used_unchanged(self):
+        import monitor.watchdog as wd
+        with patch.object(wd, "triage_with_claude", return_value=_P0_DIAGNOSIS):
+            d = wd.safe_triage(_metrics_at("t"), {"cpu": True}, WatchdogConfig())
+        assert d is _P0_DIAGNOSIS
+
+
+class TestMetricsHostFlag:
+
+    def test_metrics_host_is_passed_to_server(self, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(sys, "argv", [
+            "hermes-ic-watchdog", "--once", "--no-notify",
+            "--metrics-port", "9999", "--metrics-host", "0.0.0.0",
+        ])
+        with patch.object(wd, "start_metrics_server") as mock_start, \
+             patch.object(wd, "run_once", return_value=None):
+            wd.main()
+        mock_start.assert_called_once_with(9999, host="0.0.0.0")
+
+    def test_metrics_host_defaults_to_localhost(self, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(sys, "argv", ["hermes-ic-watchdog", "--once", "--no-notify", "--metrics-port", "9999"])
+        with patch.object(wd, "start_metrics_server") as mock_start, \
+             patch.object(wd, "run_once", return_value=None):
+            wd.main()
+        mock_start.assert_called_once_with(9999, host="127.0.0.1")
+
+
+class TestExampleConfig:
+
+    def test_print_example_config(self, capsys, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(sys, "argv", ["hermes-ic-watchdog", "--print-example-config"])
+        wd.main()
+        out = capsys.readouterr().out
+        assert "remediation_allowlist" in out
+        assert "p0_renotify_minutes" in out
+
+    def test_example_config_has_no_errors(self):
+        import monitor.watchdog as wd
+        errors, _ = validate_config(str(wd.example_config_path()))
+        assert errors == []
+
+    def test_example_config_is_declared_as_package_data(self):
+        text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+        assert "watchdog_config.example.yaml" in text

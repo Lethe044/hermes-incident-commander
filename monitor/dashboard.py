@@ -453,6 +453,8 @@ def render_html(records: list[dict[str, Any]]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate the Hermes Incident Commander dashboard")
+    from monitor import __version__
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--output", default=str(Path.home() / ".hermes" / "dashboard.html"))
     parser.add_argument("--open", action="store_true", help="Open the dashboard in your browser")
     args = parser.parse_args()
