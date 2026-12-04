@@ -57,6 +57,8 @@ jobs:
           /tmp/wheel-venv/bin/hermes-ic-watchdog --version
           /tmp/wheel-venv/bin/hermes-ic-search --version
           /tmp/wheel-venv/bin/hermes-ic-dashboard --version
+          /tmp/wheel-venv/bin/hermes-ic version
+          /tmp/wheel-venv/bin/hermes-ic watch --help > /dev/null
           /tmp/wheel-venv/bin/hermes-ic-watchdog --print-example-config > /tmp/example.yaml
           /tmp/wheel-venv/bin/hermes-ic-watchdog --config /tmp/example.yaml --validate-config
 

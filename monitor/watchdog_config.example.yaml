@@ -56,3 +56,26 @@ model: "claude-sonnet-4-20250514"
 # recovers.
 # p0_renotify_minutes: 30
 # p0_renotify_max: 3
+
+# Optional: route alerts by severity/category instead of sending every
+# alert to every configured channel. Rules are checked top to bottom; the
+# first match wins. "severities"/"categories" are optional (omit = any).
+# Channels: discord, slack, teams, pagerduty, generic. An incident that
+# matches no rule goes to every configured channel.
+# notification_routing:
+#   - severities: [P0]
+#     channels: [pagerduty, teams]
+#   - categories: [disk]
+#     channels: [slack]
+
+# Optional: dead-man's switch. GET this URL after every completed check (at
+# most once per heartbeat_interval_seconds) so a healthchecks.io / Uptime
+# Kuma "push" / Better Stack heartbeat monitor alerts you if the watchdog
+# itself stops. Also read from HERMES_HEARTBEAT_URL.
+# heartbeat_url: "https://hc-ping.com/your-uuid"
+# heartbeat_interval_seconds: 300
+
+# Optional: inside a container, watch the container's own CPU/memory usage
+# against its limits (cgroup v1 or v2) instead of host-wide numbers.
+# metrics_source: cgroup        # default: host
+# cgroup_root: /sys/fs/cgroup

@@ -3,7 +3,67 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.9.0] - Unreleased
+## [2.10.0] - Unreleased
+
+### Added
+- **Notification routing** - `notification_routing` in the watchdog
+  config: rules of `{severities?, categories?, channels}`, first match
+  wins, no match means every configured channel. Applied to incident
+  alerts and P0 reminders (a reminder routed to no channels is skipped,
+  not counted). `Notifier.send()`/`send_alert()` take a new `channels=`
+  argument, and `Notifier.configured_channels` lists what is set up.
+  `--validate-config` reports unknown channels and severities as errors,
+  and warns about categories the watchdog never produces, unknown rule
+  keys, rules that can never match because an earlier catch-all rule
+  does, and rules that route to no channels.
+- **Dead-man's switch heartbeat** - `heartbeat_url` /
+  `heartbeat_interval_seconds` (default 300), `HERMES_HEARTBEAT_URL`, or
+  `--heartbeat-url`: an HTTP GET after every completed check, rate-limited
+  per process, for healthchecks.io / Uptime Kuma push / Better Stack.
+  Never raises; non-http(s) URLs are ignored; dry runs don't ping.
+  `install-watchdog.sh` now carries `HERMES_HEARTBEAT_URL` into its
+  EnvironmentFile.
+- **Container-aware metrics** - `metrics_source: cgroup` /
+  `--metrics-source cgroup` reads the process's own cgroup (v1 or v2, auto
+  detected, including combined `cpu,cpuacct` v1 mounts): CPU as a share
+  of the CPU quota, memory against the memory limit minus reclaimable
+  `inactive_file` (the same accounting as `docker stats`). Unlimited
+  quotas fall back to all CPUs / host memory; a missing hierarchy falls
+  back to host-wide metrics with a one-time warning.
+- **Incident digest** - `incident_db.py --digest [--days N]` (default 7):
+  incidents in the window and the change from the previous window,
+  severity/category breakdown, auto-remediated count, busiest hour (UTC),
+  categories that came back 3+ times, and the five most recent incidents.
+  `--format text|markdown|json`; syncs the index first. `--send` posts the
+  text version via the new `Notifier.send_digest()` to Discord/Slack/
+  Teams/generic webhook (never PagerDuty) and exits non-zero if nothing
+  could be delivered.
+- **Weekly digest timer** - `install-watchdog.sh --with-digest-timer
+  [--digest-days N]` installs a systemd timer (Mondays 09:00, persistent)
+  running `incident_db.py --digest --send`; removed by `--uninstall`.
+- **`hermes-ic` command** - `hermes-ic watch | db | digest | dashboard |
+  notify-test | version` (`monitor/cli.py`), forwarding arguments to the
+  existing modules. The `hermes-ic-*` scripts are unchanged.
+- **CI**: the wheel smoke test also runs `hermes-ic`; the Docker workflow
+  now runs the cgroup metrics against a real `--memory 256m --cpus 0.5`
+  container on the runner.
+
+### Changed
+- `incident_db.py` rejects contradictory flags with a clear error
+  (`--send` without `--digest`, `--format markdown` with `--search`/
+  `--stats`, `--format csv` with `--digest`, `--days` below 1).
+
+### Tests
+- 64 new tests: `TestNotificationRouting` (17), `TestHeartbeat` (10),
+  `TestCgroupMetrics` (12, v1 and v2 fixtures), `TestIncidentDigest` (17)
+  and `TestUmbrellaCLI` (8). 333 tests total. Verified by hand as
+  well: cgroup v1 readings inside a real `--memory 256m --cpus 0.5`
+  container (0.5 CPU limit detected, a busy loop reads 100%, allocating
+  150 MiB reads about 90-99%), the digest on sample history, and
+  `install-watchdog.sh --with-digest-timer` installed, validated with
+  `systemd-analyze calendar`, and uninstalled against a stub `systemctl`.
+
+## [2.9.0] - Released
 
 ### Added
 - **PyPI releases** - `.github/workflows/publish.yml` builds the sdist and

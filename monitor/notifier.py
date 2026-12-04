@@ -89,6 +89,10 @@ _ADAPTIVE_COLOR_BY_SEVERITY = {
 
 TEAMS_FORMATS = ("messagecard", "adaptive")
 
+# Channel names accepted by `channels=` on send()/send_alert() and by the
+# watchdog's `notification_routing` config.
+CHANNELS = ("discord", "slack", "teams", "pagerduty", "generic")
+
 
 @dataclass
 class NotifyResult:
@@ -142,6 +146,18 @@ class Notifier:
             or self.pagerduty_routing_key or self.generic_webhook_url
         )
 
+    @property
+    def configured_channels(self) -> list[str]:
+        """Names (from CHANNELS) of every channel that has a URL/key set."""
+        present = {
+            "discord": self.discord_webhook_url,
+            "slack": self.slack_webhook_url,
+            "teams": self.teams_webhook_url,
+            "pagerduty": self.pagerduty_routing_key,
+            "generic": self.generic_webhook_url,
+        }
+        return [name for name in CHANNELS if present[name]]
+
     # -- low level -----------------------------------------------------
 
     def _post_json(self, url: str, payload: dict) -> NotifyResult:
@@ -183,26 +199,39 @@ class Notifier:
             detail=f"{last_detail} (gave up after {attempts} attempt{'s' if attempts != 1 else ''})",
         )
 
-    def send(self, message: str, title: str | None = None, severity: str | None = None) -> list[NotifyResult]:
+    def send(
+        self,
+        message: str,
+        title: str | None = None,
+        severity: str | None = None,
+        channels: list[str] | None = None,
+    ) -> list[NotifyResult]:
         """Send a plain-text style message to every configured channel.
         `severity` is optional and only included in the generic webhook
-        payload (Discord/Slack render it via `title` instead)."""
-        results: list[NotifyResult] = []
+        payload (Discord/Slack render it via `title` instead).
 
-        if self.discord_webhook_url:
+        `channels`, if given, restricts delivery to those channel names
+        (see CHANNELS) - e.g. ["slack"] - and is how the watchdog's
+        `notification_routing` is applied. None (the default) means every
+        configured channel; an empty list sends nothing. PagerDuty is not
+        a send() channel (it's an event API, see send_pagerduty_event)."""
+        results: list[NotifyResult] = []
+        allowed = set(CHANNELS) if channels is None else set(channels)
+
+        if self.discord_webhook_url and "discord" in allowed:
             content = f"**{title}**\n{message}" if title else message
             results.append(self._post_json(self.discord_webhook_url, {"content": content[:1900]}))
 
-        if self.slack_webhook_url:
+        if self.slack_webhook_url and "slack" in allowed:
             text = f"*{title}*\n{message}" if title else message
             results.append(self._post_json(self.slack_webhook_url, {"text": text[:3800]}))
 
-        if self.teams_webhook_url:
+        if self.teams_webhook_url and "teams" in allowed:
             results.append(self._post_json(
                 self.teams_webhook_url, self._render_teams_payload(title, message, severity)
             ))
 
-        if self.generic_webhook_url:
+        if self.generic_webhook_url and "generic" in allowed:
             payload = self._render_generic_webhook_payload(title, message, severity)
             results.append(self._post_json(self.generic_webhook_url, payload))
 
@@ -362,10 +391,22 @@ class Notifier:
         return results
 
     def send_alert(
-        self, severity: str, title_text: str, detail: str, dedup_key: str | None = None
+        self,
+        severity: str,
+        title_text: str,
+        detail: str,
+        dedup_key: str | None = None,
+        channels: list[str] | None = None,
     ) -> list[NotifyResult]:
+        """Sends an incident alert to every configured channel, or only to
+        `channels` if given (see send()). PagerDuty is included only when
+        `channels` is None or contains "pagerduty"."""
         emoji = {"P0": "🚨", "P1": "🔴", "P2": "🟠", "P3": "🟡"}.get(severity, "ℹ️")
-        results = self.send(detail, title=f"{emoji} {severity} - {title_text}", severity=severity)
+        results = self.send(
+            detail, title=f"{emoji} {severity} - {title_text}", severity=severity, channels=channels,
+        )
+        if channels is not None and "pagerduty" not in channels:
+            return results
 
         pd_result = self.send_pagerduty_event(
             summary=f"[{severity}] {title_text}: {detail.splitlines()[0]}"[:1024],
@@ -385,6 +426,12 @@ class Notifier:
 
     def send_daily_briefing(self, summary: str) -> list[NotifyResult]:
         return self.send(summary, title="📋 Daily Incident Briefing")
+
+    def send_digest(self, summary: str, days: int, channels: list[str] | None = None) -> list[NotifyResult]:
+        """Sends an incident digest (see `incident_db.py --digest --send`).
+        Never pages PagerDuty - a digest is a report, not an incident."""
+        allowed = [c for c in (channels if channels is not None else CHANNELS) if c != "pagerduty"]
+        return self.send(summary, title=f"📋 Incident digest - last {days} day(s)", channels=allowed)
 
 
 def test_notify() -> None:

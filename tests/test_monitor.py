@@ -3075,3 +3075,673 @@ class TestExampleConfig:
     def test_example_config_is_declared_as_package_data(self):
         text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
         assert "watchdog_config.example.yaml" in text
+
+
+# ---------------------------------------------------------------------------
+# 2.10.0: notification routing
+# ---------------------------------------------------------------------------
+
+class TestNotificationRouting:
+
+    def _ok(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+    def _hosts(self, mock_urlopen):
+        return [c[0][0].full_url.split("/")[2] for c in mock_urlopen.call_args_list]
+
+    def _all_channels(self):
+        return Notifier(
+            discord_webhook_url="https://discord.com/api/webhooks/x/y",
+            slack_webhook_url="https://hooks.slack.com/services/x",
+            teams_webhook_url="https://outlook.office.com/webhook/x",
+            pagerduty_routing_key="R0UTING-KEY",
+            generic_webhook_url="https://generic.example.com/hook",
+            max_retries=0,
+        )
+
+    def test_configured_channels(self):
+        assert self._all_channels().configured_channels == ["discord", "slack", "teams", "pagerduty", "generic"]
+        assert Notifier(slack_webhook_url="https://hooks.slack.com/x").configured_channels == ["slack"]
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_send_alert_without_channels_reaches_everything(self, mock_urlopen):
+        self._ok(mock_urlopen)
+        self._all_channels().send_alert("P1", "disk", "full")
+        assert sorted(self._hosts(mock_urlopen)) == sorted([
+            "discord.com", "hooks.slack.com", "outlook.office.com",
+            "generic.example.com", "events.pagerduty.com",
+        ])
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_send_alert_restricted_to_channels(self, mock_urlopen):
+        self._ok(mock_urlopen)
+        self._all_channels().send_alert("P1", "disk", "full", channels=["slack", "pagerduty"])
+        assert sorted(self._hosts(mock_urlopen)) == ["events.pagerduty.com", "hooks.slack.com"]
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_empty_channel_list_sends_nothing(self, mock_urlopen):
+        assert self._all_channels().send_alert("P1", "disk", "full", channels=[]) == []
+        mock_urlopen.assert_not_called()
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_send_digest_never_pages_pagerduty(self, mock_urlopen):
+        self._ok(mock_urlopen)
+        self._all_channels().send_digest("summary", days=7)
+        hosts = self._hosts(mock_urlopen)
+        assert "events.pagerduty.com" not in hosts
+        assert "hooks.slack.com" in hosts
+        payload = json.loads(mock_urlopen.call_args_list[0][0][0].data.decode())
+        assert "last 7 day" in json.dumps(payload)
+
+    def test_route_first_match_wins(self):
+        from monitor.watchdog import route_channels
+        cfg = WatchdogConfig(notification_routing=[
+            {"severities": ["P0"], "channels": ["pagerduty", "teams"]},
+            {"categories": ["disk"], "channels": ["slack"]},
+        ])
+        assert route_channels(cfg, "P0", "disk") == ["pagerduty", "teams"]
+        assert route_channels(cfg, "P2", "disk") == ["slack"]
+        assert route_channels(cfg, "P2", "cpu") is None  # no match -> every channel
+
+    def test_route_category_alias_and_case(self):
+        from monitor.watchdog import route_channels
+        cfg = WatchdogConfig(notification_routing=[{"categories": ["MEM"], "channels": ["slack"]}])
+        assert route_channels(cfg, "P1", "memory") == ["slack"]
+
+    def test_route_skips_malformed_rules(self):
+        from monitor.watchdog import route_channels
+        cfg = WatchdogConfig(notification_routing=[
+            "not a rule", {"severities": ["P1"]}, {"channels": ["discord", "carrier-pigeon"]},
+        ])
+        assert route_channels(cfg, "P1", "cpu") == ["discord"]
+
+    def test_no_routing_means_everything(self):
+        from monitor.watchdog import route_channels
+        assert route_channels(WatchdogConfig(), "P0", "cpu") is None
+
+    def test_run_once_applies_routing(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(notification_routing=[{"categories": ["cpu"], "channels": ["slack"]}])
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            wd.run_once(cfg, notifier, quiet=True)
+        assert mock_send.call_args.kwargs["channels"] == ["slack"]
+
+    def test_routing_to_no_channels_suppresses_and_still_reports(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(notification_routing=[{"severities": ["P1"], "channels": []}])
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            report = wd.run_once(cfg, notifier, quiet=True)
+        mock_send.assert_not_called()
+        assert report is not None and report.exists()
+
+    def test_p0_reminders_follow_routing(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        wd._save_escalations({"hermes-ic-cpu": {
+            "keys": ["cpu"], "category": "cpu", "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00", "reminders": 0, "report": "r.md",
+        }})
+        cfg = WatchdogConfig(p0_renotify_minutes=15,
+                             notification_routing=[{"severities": ["P0"], "channels": ["pagerduty"]}])
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(_metrics_at("2026-01-01T10:20:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True)
+        assert mock_send.call_args.kwargs["channels"] == ["pagerduty"]
+
+    def test_p0_reminders_routed_nowhere_are_not_counted(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        wd._save_escalations({"hermes-ic-cpu": {
+            "keys": ["cpu"], "category": "cpu", "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00", "reminders": 0, "report": "r.md",
+        }})
+        cfg = WatchdogConfig(p0_renotify_minutes=15, notification_routing=[{"channels": []}])
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(_metrics_at("2026-01-01T10:20:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True)
+        assert sent == []
+        mock_send.assert_not_called()
+        assert json.loads(wd.ESCALATION_FILE.read_text())["hermes-ic-cpu"]["reminders"] == 0
+
+    def _validate(self, tmp_path, text):
+        p = tmp_path / "cfg.yaml"
+        p.write_text(text)
+        return validate_config(str(p))
+
+    def test_validate_routing_ok(self, tmp_path):
+        errors, warnings = self._validate(tmp_path, (
+            "notification_routing:\n"
+            "  - severities: [P0]\n    channels: [pagerduty, teams]\n"
+            "  - categories: [disk, mem]\n    channels: [slack]\n"
+        ))
+        assert errors == []
+        assert not any("notification_routing" in w for w in warnings)
+
+    def test_validate_routing_errors(self, tmp_path):
+        errors, _ = self._validate(tmp_path, (
+            "notification_routing:\n"
+            "  - severities: [P9]\n    channels: [slack]\n"
+            "  - channels: [fax]\n"
+            "  - severities: [P1]\n"
+            "  - just a string\n"
+        ))
+        joined = "\n".join(errors)
+        assert "notification_routing[0].severities" in joined
+        assert "unknown channel" in joined and "fax" in joined
+        assert "notification_routing[2].channels" in joined
+        assert "notification_routing[3]" in joined
+
+    def test_validate_routing_warnings(self, tmp_path):
+        _, warnings = self._validate(tmp_path, (
+            "notification_routing:\n"
+            "  - channels: [slack]\n"
+            "  - severities: [P0]\n    channels: []\n    severity: [P1]\n"
+            "  - categories: [kubernetes]\n    channels: [slack]\n"
+        ))
+        joined = "\n".join(warnings)
+        assert "can never match" in joined
+        assert "no channels" in joined
+        assert "unknown key 'severity'" in joined
+        assert "kubernetes" in joined
+
+    def test_validate_routing_not_a_list(self, tmp_path):
+        errors, _ = self._validate(tmp_path, "notification_routing: {channels: [slack]}\n")
+        assert any("'notification_routing' must be a list" in e for e in errors)
+
+
+# ---------------------------------------------------------------------------
+# 2.10.0: dead-man's switch heartbeat
+# ---------------------------------------------------------------------------
+
+class TestHeartbeat:
+
+    def _reset(self, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd, "_last_heartbeat_at", 0.0)
+        monkeypatch.delenv("HERMES_HEARTBEAT_URL", raising=False)
+        return wd
+
+    def _ok(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+    @patch("monitor.watchdog.urllib.request.urlopen")
+    def test_disabled_by_default(self, mock_urlopen, monkeypatch):
+        wd = self._reset(monkeypatch)
+        assert wd.send_heartbeat(WatchdogConfig(), quiet=True) is False
+        mock_urlopen.assert_not_called()
+
+    @patch("monitor.watchdog.urllib.request.urlopen")
+    def test_sends_get_with_user_agent(self, mock_urlopen, monkeypatch):
+        wd = self._reset(monkeypatch)
+        self._ok(mock_urlopen)
+        cfg = WatchdogConfig(heartbeat_url="https://hc-ping.com/abc")
+        assert wd.send_heartbeat(cfg, quiet=True) is True
+        req = mock_urlopen.call_args[0][0]
+        assert req.full_url == "https://hc-ping.com/abc"
+        assert req.get_method() == "GET"
+        assert req.data is None
+        assert "hermes-incident-commander/" in req.get_header("User-agent")
+
+    @patch("monitor.watchdog.urllib.request.urlopen")
+    def test_rate_limited_by_interval(self, mock_urlopen, monkeypatch):
+        wd = self._reset(monkeypatch)
+        self._ok(mock_urlopen)
+        cfg = WatchdogConfig(heartbeat_url="https://hc-ping.com/abc", heartbeat_interval_seconds=300)
+        assert wd.send_heartbeat(cfg, quiet=True) is True
+        assert wd.send_heartbeat(cfg, quiet=True) is False
+        assert mock_urlopen.call_count == 1
+        assert wd.send_heartbeat(cfg, force=True, quiet=True) is True
+        assert mock_urlopen.call_count == 2
+
+    @patch("monitor.watchdog.urllib.request.urlopen")
+    def test_interval_zero_pings_every_time(self, mock_urlopen, monkeypatch):
+        wd = self._reset(monkeypatch)
+        self._ok(mock_urlopen)
+        cfg = WatchdogConfig(heartbeat_url="https://hc-ping.com/abc", heartbeat_interval_seconds=0)
+        for _ in range(3):
+            wd.send_heartbeat(cfg, quiet=True)
+        assert mock_urlopen.call_count == 3
+
+    @patch("monitor.watchdog.urllib.request.urlopen")
+    def test_env_var_fallback(self, mock_urlopen, monkeypatch):
+        wd = self._reset(monkeypatch)
+        self._ok(mock_urlopen)
+        monkeypatch.setenv("HERMES_HEARTBEAT_URL", "https://push.example.com/api/push/xyz")
+        assert wd.send_heartbeat(WatchdogConfig(), quiet=True) is True
+        assert mock_urlopen.call_args[0][0].full_url == "https://push.example.com/api/push/xyz"
+
+    @patch("monitor.watchdog.urllib.request.urlopen")
+    def test_failure_never_raises(self, mock_urlopen, monkeypatch):
+        wd = self._reset(monkeypatch)
+        mock_urlopen.side_effect = urllib.error.URLError("unreachable")
+        assert wd.send_heartbeat(WatchdogConfig(heartbeat_url="https://hc-ping.com/abc"), quiet=True) is False
+
+    def test_non_http_url_is_ignored(self, monkeypatch):
+        wd = self._reset(monkeypatch)
+        with patch("monitor.watchdog.urllib.request.urlopen") as mock_urlopen:
+            assert wd.send_heartbeat(WatchdogConfig(heartbeat_url="file:///etc/passwd"), quiet=True) is False
+        mock_urlopen.assert_not_called()
+
+    def test_run_once_pings_after_clean_and_breach_polls_but_not_dry_run(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(heartbeat_url="https://hc-ping.com/abc")
+        with patch.object(wd, "send_heartbeat") as mock_hb, \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING):
+            with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00", cpu=5)):
+                wd.run_once(cfg, Notifier(), quiet=True)
+            with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:01:00+00:00")):
+                wd.run_once(cfg, Notifier(), quiet=True)
+                wd.run_once(cfg, Notifier(), quiet=True, dry_run=True)
+        assert mock_hb.call_count == 2
+
+    def test_watch_forever_pings_every_poll(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        seq = [_metrics_at("2026-01-01T10:00:00+00:00", cpu=5), _metrics_at("2026-01-01T10:01:00+00:00", cpu=5)]
+        with patch.object(wd, "collect_metrics", side_effect=seq), \
+             patch.object(wd.time, "sleep"), \
+             patch.object(wd, "send_heartbeat") as mock_hb:
+            wd.watch_forever(WatchdogConfig(), Notifier(), max_iterations=2)
+        assert mock_hb.call_count == 2
+
+    def test_validate_heartbeat(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("heartbeat_url: ftp://nope\nheartbeat_interval_seconds: -1\n")
+        errors, _ = validate_config(str(p))
+        assert any("heartbeat_url" in e for e in errors)
+        assert any("heartbeat_interval_seconds" in e for e in errors)
+        p.write_text("heartbeat_url: https://hc-ping.com/abc\nheartbeat_interval_seconds: 60\n")
+        assert validate_config(str(p))[0] == []
+
+
+# ---------------------------------------------------------------------------
+# 2.10.0: cgroup (container) metrics
+# ---------------------------------------------------------------------------
+
+class TestCgroupMetrics:
+
+    def _v2(self, root, usage_usec=1_000_000, cpu_max="50000 100000", current=200 * 2**20,
+            mem_max=str(256 * 2**20), inactive=50 * 2**20):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "cpu.stat").write_text(f"usage_usec {usage_usec}\nuser_usec 1\nsystem_usec 1\n")
+        (root / "cpu.max").write_text(cpu_max + "\n")
+        (root / "memory.current").write_text(f"{current}\n")
+        (root / "memory.max").write_text(mem_max + "\n")
+        (root / "memory.stat").write_text(f"anon 1\nfile 2\ninactive_file {inactive}\n")
+        return root
+
+    def _v1(self, root, usage_ns=1_000_000_000, quota=50000, period=100000,
+            usage=200 * 2**20, limit=256 * 2**20, inactive=50 * 2**20, combined=False):
+        cpu_dir = root / ("cpu,cpuacct" if combined else "cpu")
+        acct_dir = cpu_dir if combined else root / "cpuacct"
+        for d in (cpu_dir, acct_dir, root / "memory"):
+            d.mkdir(parents=True, exist_ok=True)
+        (cpu_dir / "cpu.cfs_quota_us").write_text(f"{quota}\n")
+        (cpu_dir / "cpu.cfs_period_us").write_text(f"{period}\n")
+        (acct_dir / "cpuacct.usage").write_text(f"{usage_ns}\n")
+        (root / "memory" / "memory.usage_in_bytes").write_text(f"{usage}\n")
+        (root / "memory" / "memory.limit_in_bytes").write_text(f"{limit}\n")
+        (root / "memory" / "memory.stat").write_text(f"cache 1\ntotal_inactive_file {inactive}\n")
+        return root
+
+    def _fake_clock(self, on_sleep):
+        clock = {"t": 100.0}
+
+        def sleep(seconds):
+            on_sleep()
+            clock["t"] += seconds
+
+        return sleep, (lambda: clock["t"])
+
+    def test_version_detection(self, tmp_path):
+        from monitor.watchdog import cgroup_version
+        assert cgroup_version(self._v2(tmp_path / "v2")) == 2
+        assert cgroup_version(self._v1(tmp_path / "v1")) == 1
+        assert cgroup_version(tmp_path / "missing") is None
+
+    def test_v2_cpu_percent_against_quota(self, tmp_path):
+        from monitor.watchdog import read_cgroup_cpu_percent
+        root = self._v2(tmp_path)
+        # 0.25 CPU-seconds used in 1s against a 0.5 CPU quota = 50%
+        sleep, mono = self._fake_clock(lambda: self._v2(root, usage_usec=1_250_000))
+        assert read_cgroup_cpu_percent(root, _sleep=sleep, _monotonic=mono) == 50.0
+
+    def test_v2_cpu_unlimited_uses_all_cpus(self, tmp_path, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd.os, "cpu_count", lambda: 4)
+        root = self._v2(tmp_path, cpu_max="max 100000")
+        sleep, mono = self._fake_clock(lambda: self._v2(root, cpu_max="max 100000", usage_usec=2_000_000))
+        assert wd.read_cgroup_cpu_percent(root, _sleep=sleep, _monotonic=mono) == 25.0
+
+    def test_cpu_percent_is_clamped(self, tmp_path):
+        from monitor.watchdog import read_cgroup_cpu_percent
+        root = self._v2(tmp_path)
+        sleep, mono = self._fake_clock(lambda: self._v2(root, usage_usec=9_000_000))
+        assert read_cgroup_cpu_percent(root, _sleep=sleep, _monotonic=mono) == 100.0
+
+    def test_v2_memory_excludes_inactive_file(self, tmp_path):
+        from monitor.watchdog import read_cgroup_mem_percent
+        # (200 - 50) MiB of 256 MiB
+        assert read_cgroup_mem_percent(self._v2(tmp_path)) == round(150 / 256 * 100, 1)
+
+    def test_v2_memory_unlimited_uses_host_total(self, tmp_path, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd, "_host_memory_total", lambda: 1024 * 2**20)
+        assert wd.read_cgroup_mem_percent(self._v2(tmp_path, mem_max="max")) == round(150 / 1024 * 100, 1)
+
+    def test_v1_cpu_and_memory(self, tmp_path, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd, "_host_memory_total", lambda: 8 * 2**30)
+        root = self._v1(tmp_path)
+        sleep, mono = self._fake_clock(lambda: self._v1(root, usage_ns=1_500_000_000))
+        assert wd.read_cgroup_cpu_percent(root, _sleep=sleep, _monotonic=mono) == 100.0
+        assert wd.read_cgroup_mem_percent(root) == round(150 / 256 * 100, 1)
+
+    def test_v1_combined_cpu_cpuacct_mount_and_unlimited(self, tmp_path, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd.os, "cpu_count", lambda: 2)
+        monkeypatch.setattr(wd, "_host_memory_total", lambda: 1024 * 2**20)
+        # quota -1 = unlimited; v1's "unlimited" memory sentinel is a huge number
+        root = self._v1(tmp_path, quota=-1, limit=9223372036854771712, combined=True)
+        sleep, mono = self._fake_clock(
+            lambda: self._v1(root, quota=-1, limit=9223372036854771712, combined=True, usage_ns=2_000_000_000)
+        )
+        assert wd.read_cgroup_cpu_percent(root, _sleep=sleep, _monotonic=mono) == 50.0
+        assert wd.read_cgroup_mem_percent(root) == round(150 / 1024 * 100, 1)
+
+    def test_collect_metrics_uses_cgroup_source(self, tmp_path, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd, "read_cgroup_cpu_percent", lambda root: 42.0)
+        monkeypatch.setattr(wd, "read_cgroup_mem_percent", lambda root: 77.0)
+        m = wd.collect_metrics(WatchdogConfig(metrics_source="cgroup", cgroup_root=str(tmp_path)))
+        assert (m.cpu_percent, m.mem_percent) == (42.0, 77.0)
+
+    def test_collect_metrics_falls_back_to_host(self, tmp_path, monkeypatch, capsys):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd, "_cgroup_fallback_warned", False)
+        with patch.object(wd.psutil, "cpu_percent", return_value=12.0):
+            m = wd.collect_metrics(WatchdogConfig(metrics_source="cgroup", cgroup_root=str(tmp_path / "none")))
+        assert m.cpu_percent == 12.0
+        assert "using host-wide metrics" in capsys.readouterr().out
+
+    def test_validate_metrics_source(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("metrics_source: kubernetes\n")
+        assert any("metrics_source" in e for e in validate_config(str(p))[0])
+        p.write_text(f"metrics_source: cgroup\ncgroup_root: {tmp_path / 'nothing'}\n")
+        errors, warnings = validate_config(str(p))
+        assert errors == []
+        assert any("fall back to host-wide" in w for w in warnings)
+
+    def test_cli_flags_override_config(self, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(sys, "argv", [
+            "hermes-ic-watchdog", "--once", "--no-notify",
+            "--metrics-source", "cgroup", "--heartbeat-url", "https://hc-ping.com/x",
+        ])
+        with patch.object(wd, "run_once", return_value=None) as mock_run:
+            wd.main()
+        cfg = mock_run.call_args[0][0]
+        assert cfg.metrics_source == "cgroup"
+        assert cfg.heartbeat_url == "https://hc-ping.com/x"
+
+
+# ---------------------------------------------------------------------------
+# 2.10.0: incident digest
+# ---------------------------------------------------------------------------
+
+_DIGEST_NOW = datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc)
+
+
+class TestIncidentDigest:
+
+    def _seed(self, tmp_path, monkeypatch, records):
+        import monitor.incident_db as idb
+        history = tmp_path / "history.jsonl"
+        history.write_text("\n".join(json.dumps(r) for r in records) + ("\n" if records else ""))
+        monkeypatch.setattr(idb, "INCIDENT_DIR", tmp_path)
+        monkeypatch.setattr(idb, "HISTORY_LOG", history)
+        monkeypatch.setattr(idb, "DB_PATH", tmp_path / "incidents.db")
+        conn = idb.get_connection()
+        idb.sync(conn)
+        return idb, conn
+
+    def _rec(self, hours_ago, severity, category, n, remediated=False, cause=None):
+        return {
+            "timestamp": (_DIGEST_NOW - timedelta(hours=hours_ago)).isoformat(),
+            "severity": severity, "category": category,
+            "root_cause": cause or f"cause {n}", "auto_remediated": remediated, "report_file": f"r{n}.md",
+        }
+
+    def _standard(self):
+        return [
+            self._rec(1, "P1", "disk", 1, remediated=True),
+            self._rec(2, "P2", "disk", 2),
+            self._rec(27, "P2", "disk", 3, remediated=True),
+            self._rec(49, "P0", "service", 4),
+            self._rec(24 * 9, "P3", "cpu", 5),         # previous window
+            self._rec(24 * 40, "P3", "cpu", 6),        # outside both windows
+        ]
+
+    def test_window_totals_and_change(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        d = idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)
+        assert d["total"] == 4
+        assert d["previous_total"] == 1
+        assert d["change"] == 3
+        assert d["auto_remediated"] == 2
+
+    def test_breakdowns_are_sorted(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        d = idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)
+        assert list(d["by_severity"]) == ["P0", "P1", "P2"]
+        assert list(d["by_category"].items()) == [("disk", 3), ("service", 1)]
+        assert d["recurring_categories"] == ["disk"]
+
+    def test_busiest_hour_tie_prefers_earliest_hour(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, [
+            self._rec(1, "P2", "cpu", 1), self._rec(25, "P2", "cpu", 2),   # 11:00 x2
+            self._rec(3, "P2", "cpu", 3), self._rec(27, "P2", "cpu", 4),   # 09:00 x2
+        ])
+        assert idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)["busiest_hour"] == {"hour_utc": 9, "count": 2}
+
+    def test_busiest_hour_and_recent_order(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        d = idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)
+        assert d["busiest_hour"] == {"hour_utc": 11, "count": 2}  # 1h ago and 49h ago are both 11:00
+        assert [r["report_file"] for r in d["recent"]] == ["r1.md", "r2.md", "r3.md", "r4.md"]
+
+    def test_recent_is_capped_at_five(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, [self._rec(h, "P2", "cpu", h) for h in range(1, 9)])
+        assert len(idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)["recent"]) == 5
+
+    def test_custom_window(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        d = idb.compute_digest(1, conn=conn, now=_DIGEST_NOW)
+        assert d["total"] == 2          # 1h and 2h ago
+        assert d["previous_total"] == 1  # 27h ago
+
+    def test_format_text(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        text = idb.format_digest(idb.compute_digest(7, conn=conn, now=_DIGEST_NOW))
+        assert "4 incident(s) in the last 7 day(s) (up 3 vs the previous 7 day(s): 1)" in text
+        assert "By severity: P0: 1, P1: 1, P2: 2" in text
+        assert "Keeps coming back (3+ times): disk" in text
+        assert "Busiest hour: 11:00 UTC" in text
+        assert not text.startswith("#")
+
+    def test_format_markdown_and_json(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        d = idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)
+        md = idb.format_digest(d, fmt="markdown")
+        assert md.startswith("# Incident digest - last 7 day(s)")
+        assert "## Most recent" in md
+        assert json.loads(idb.format_digest(d, fmt="json"))["total"] == 4
+
+    def test_long_root_cause_is_truncated(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, [self._rec(1, "P1", "cpu", 1, cause="x" * 400)])
+        text = idb.format_digest(idb.compute_digest(7, conn=conn, now=_DIGEST_NOW))
+        assert "x" * 117 + "..." in text
+        assert "x" * 121 not in text
+
+    def test_empty_window(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, [self._rec(24 * 9, "P3", "cpu", 1)])
+        text = idb.format_digest(idb.compute_digest(7, conn=conn, now=_DIGEST_NOW))
+        assert text == "No incidents in the last 7 day(s) (down from 1 the 7 day(s) before)."
+        (tmp_path / "empty").mkdir()
+        idb2, conn2 = self._seed(tmp_path / "empty", monkeypatch, [])
+        assert idb2.format_digest(idb2.compute_digest(7, conn=conn2, now=_DIGEST_NOW)) == \
+            "No incidents in the last 7 day(s)."
+
+    def test_unparseable_timestamps_are_ignored(self, tmp_path, monkeypatch):
+        bad = self._rec(1, "P1", "cpu", 1)
+        bad["timestamp"] = "yesterday-ish"
+        idb, conn = self._seed(tmp_path, monkeypatch, [bad, self._rec(2, "P2", "cpu", 2)])
+        assert idb.compute_digest(7, conn=conn, now=_DIGEST_NOW)["total"] == 1
+
+    def _cli(self, idb, monkeypatch, *args):
+        monkeypatch.setattr(sys, "argv", ["hermes-ic-search", *args])
+        idb.main()
+
+    def test_cli_digest_syncs_first(self, tmp_path, monkeypatch, capsys):
+        import monitor.incident_db as idb
+        history = tmp_path / "history.jsonl"
+        history.write_text(json.dumps({
+            "timestamp": datetime.now(timezone.utc).isoformat(), "severity": "P1", "category": "disk",
+            "root_cause": "fresh one", "auto_remediated": False, "report_file": "f.md",
+        }) + "\n")
+        monkeypatch.setattr(idb, "INCIDENT_DIR", tmp_path)
+        monkeypatch.setattr(idb, "HISTORY_LOG", history)
+        monkeypatch.setattr(idb, "DB_PATH", tmp_path / "incidents.db")
+        self._cli(idb, monkeypatch, "--digest")  # no explicit --sync
+        assert "1 incident(s) in the last 7 day(s)" in capsys.readouterr().out
+
+    def test_cli_digest_send(self, tmp_path, monkeypatch, capsys):
+        from monitor.notifier import NotifyResult
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        conn.close()
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/x")
+        with patch("monitor.notifier.Notifier.send_digest",
+                   return_value=[NotifyResult("hooks.slack.com", True, "HTTP 200")]) as mock_digest:
+            # the seeded data is relative to a fixed _DIGEST_NOW, so use a window wide
+            # enough to always include it regardless of today's date
+            self._cli(idb, monkeypatch, "--digest", "--days", "36500", "--send")
+        assert mock_digest.call_args.kwargs["days"] == 36500
+        assert "6 incident(s) in the last 36500 day(s)" in mock_digest.call_args.args[0]
+        assert "[OK] hooks.slack.com" in capsys.readouterr().err
+
+    def test_cli_digest_send_failure_exits_nonzero(self, tmp_path, monkeypatch):
+        from monitor.notifier import NotifyResult
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        conn.close()
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/x")
+        with patch("monitor.notifier.Notifier.send_digest",
+                   return_value=[NotifyResult("hooks.slack.com", False, "HTTP 500")]):
+            with pytest_raises_systemexit() as ctx:
+                self._cli(idb, monkeypatch, "--digest", "--send")
+        assert ctx.code == 1
+
+    def test_cli_digest_send_without_channels(self, tmp_path, monkeypatch, capsys):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        conn.close()
+        for var in ("DISCORD_WEBHOOK_URL", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL",
+                    "PAGERDUTY_ROUTING_KEY", "GENERIC_WEBHOOK_URL"):
+            monkeypatch.delenv(var, raising=False)
+        with pytest_raises_systemexit() as ctx:
+            self._cli(idb, monkeypatch, "--digest", "--send")
+        assert ctx.code == 1
+        assert "needs at least one notification channel" in capsys.readouterr().err
+
+    def test_cli_digest_send_pagerduty_only_fails_clearly(self, tmp_path, monkeypatch, capsys):
+        idb, conn = self._seed(tmp_path, monkeypatch, self._standard())
+        conn.close()
+        for var in ("DISCORD_WEBHOOK_URL", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "GENERIC_WEBHOOK_URL"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("PAGERDUTY_ROUTING_KEY", "R0UTING-KEY")
+        with patch("monitor.notifier.urllib.request.urlopen") as mock_urlopen:
+            with pytest_raises_systemexit() as ctx:
+                self._cli(idb, monkeypatch, "--digest", "--send")
+        assert ctx.code == 1
+        mock_urlopen.assert_not_called()
+        assert "no non-PagerDuty channel" in capsys.readouterr().err
+
+    def test_cli_argument_errors(self, tmp_path, monkeypatch):
+        idb, conn = self._seed(tmp_path, monkeypatch, [])
+        conn.close()
+        for args in (["--stats", "--send"], ["--digest", "--days", "0"],
+                     ["--stats", "--format", "markdown"], ["--digest", "--format", "csv"]):
+            with pytest_raises_systemexit() as ctx:
+                self._cli(idb, monkeypatch, *args)
+            assert ctx.code == 2, args
+
+
+# ---------------------------------------------------------------------------
+# 2.10.0: hermes-ic umbrella command
+# ---------------------------------------------------------------------------
+
+class TestUmbrellaCLI:
+
+    def test_help_and_no_args(self, capsys):
+        from monitor.cli import main
+        assert main([]) == 0
+        assert "commands:" in capsys.readouterr().out
+        assert main(["--help"]) == 0
+
+    def test_version(self, capsys):
+        from monitor import __version__
+        from monitor.cli import main
+        assert main(["version"]) == 0
+        assert main(["--version"]) == 0
+        assert capsys.readouterr().out.count(f"hermes-ic {__version__}") == 2
+
+    def test_unknown_command(self, capsys):
+        from monitor.cli import main
+        assert main(["frobnicate"]) == 2
+        assert "unknown command 'frobnicate'" in capsys.readouterr().err
+
+    def test_watch_forwards_arguments(self):
+        from monitor.cli import main
+        seen = {}
+        with patch("monitor.watchdog.main", side_effect=lambda: seen.setdefault("argv", list(sys.argv))):
+            assert main(["watch", "--once", "--cpu-threshold", "80"]) == 0
+        assert seen["argv"] == ["hermes-ic watch", "--once", "--cpu-threshold", "80"]
+
+    def test_digest_prepends_flag(self):
+        from monitor.cli import main
+        seen = {}
+        with patch("monitor.incident_db.main", side_effect=lambda: seen.setdefault("argv", list(sys.argv))):
+            main(["digest", "--days", "3"])
+        assert seen["argv"] == ["hermes-ic digest", "--digest", "--days", "3"]
+
+    def test_db_and_dashboard_and_notify_test_dispatch(self):
+        from monitor.cli import main
+        with patch("monitor.incident_db.main") as db_main, \
+             patch("monitor.dashboard.main") as dash_main, \
+             patch("monitor.notifier.test_notify") as notify:
+            main(["db", "--stats"])
+            main(["dashboard", "--output", "/tmp/x.html"])
+            main(["notify-test"])
+        db_main.assert_called_once()
+        dash_main.assert_called_once()
+        notify.assert_called_once()
+
+    def test_exit_codes_propagate_and_argv_is_restored(self):
+        from monitor.cli import main
+        before = list(sys.argv)
+        assert main(["watch", "--version"]) == 0
+        assert main(["db", "--days", "0", "--digest"]) == 2
+        assert sys.argv == before
+
+    def test_entry_point_declared(self):
+        text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+        assert 'hermes-ic = "monitor.cli:entry_point"' in text

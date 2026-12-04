@@ -19,22 +19,21 @@ the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
   Discord bot answer "have we seen X before?" by querying the SQLite index
   directly, instead of requiring shell access to the host. Needs Slack/Discord
   signature verification designed carefully before it's exposed to the network.
-- **Per-category notification routing** - e.g. send `disk` incidents only
-  to Slack and P0s to PagerDuty + Teams, instead of every alert to every
-  configured channel. Needs a config shape that stays readable and a
-  `--validate-config` check for it.
 - **Rename the top-level `monitor`/`demo`/`environments` packages** under a
   single `hermes_incident_commander` namespace. They're generic names to
   install into a shared site-packages now that the project is on PyPI.
   Breaking change for anyone importing them directly, so it needs a
   deprecation path (re-export shims for at least one minor release).
-- **Container-aware metrics** - inside Docker, `psutil` reports host-wide
-  CPU/memory from `/proc`. An option to read the container's own cgroup
-  limits/usage instead would make the image useful for watching a single
-  container, not just the host.
-- **`hermes-ic` umbrella command** - one entry point with subcommands
-  (`hermes-ic watch`, `hermes-ic search`, `hermes-ic dashboard`) alongside
-  the existing `hermes-ic-*` scripts.
+- **Digest in the offline dashboard** - render the same `--digest`
+  summary (trend vs previous period, recurring categories) at the top of
+  `monitor/dashboard.py`'s HTML, so the dashboard and the weekly chat
+  digest tell the same story.
+- **Per-channel rate limiting** - cap how many alerts per hour a single
+  channel can receive during an incident storm (on top of the existing
+  flapping throttle), with one "N more alerts suppressed" summary.
+- **Kubernetes manifests / Helm chart** - a DaemonSet example using the
+  published image and `--metrics-source cgroup`, with the same hardening
+  as `docker-compose.example.yml`.
 
 ## Explicitly out of scope (for now)
 

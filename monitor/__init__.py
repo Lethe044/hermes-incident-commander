@@ -15,11 +15,14 @@ Modules:
                             dashboard.
     prometheus_exporter  - optional /metrics endpoint for existing
                             Prometheus/Grafana stacks.
+    incident_db          - SQLite incident index: search, stats, digest,
+                            prune.
+    cli                  - the `hermes-ic` umbrella command.
 """
 
 # Single source of truth for the runtime version string (`--version`, the
 # Prometheus build_info metric). Must match `version` in pyproject.toml -
 # tests/test_monitor.py::TestVersion enforces that.
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 
-__all__ = ["__version__", "dashboard", "notifier", "prometheus_exporter", "watchdog"]
+__all__ = ["__version__", "cli", "dashboard", "incident_db", "notifier", "prometheus_exporter", "watchdog"]

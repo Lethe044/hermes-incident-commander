@@ -21,12 +21,15 @@
 #   - The prune timer only ever removes old *report files and index rows*
 #     (see incident_db.py --prune) - it has no path to a watched service or
 #     the remediation allow-list.
+#   - The digest timer only reads the incident index and posts a summary
+#     to your notification channels (never PagerDuty).
 #
 # Usage:
 #   ./scripts/install-watchdog.sh                        # dry run - shows exactly what would happen
 #   sudo ./scripts/install-watchdog.sh --yes              # actually install (needs root)
 #   sudo ./scripts/install-watchdog.sh --yes --auto-remediate --adaptive-thresholds
 #   sudo ./scripts/install-watchdog.sh --yes --with-prune-timer --prune-older-than-days 90
+#   sudo ./scripts/install-watchdog.sh --yes --with-digest-timer --digest-days 7
 #   sudo ./scripts/install-watchdog.sh --uninstall --yes   # stop and remove everything this installed
 #
 # Anything you pass besides the flags below is forwarded verbatim to
@@ -40,6 +43,11 @@
 #                                 `incident_db.py --prune --yes`
 #   --prune-older-than-days N    Age threshold for the prune timer (default: 90;
 #                                 only meaningful with --with-prune-timer)
+#   --with-digest-timer          Also install a weekly (Monday 09:00) systemd
+#                                 timer that posts `incident_db.py --digest`
+#                                 to your notification channels
+#   --digest-days N              Window for the digest timer (default: 7;
+#                                 only meaningful with --with-digest-timer)
 #   --help, -h                   Show this help
 #
 # Advanced/testing overrides (not needed for normal use):
@@ -47,7 +55,8 @@
 #   watchdog unit file / env file are written, e.g. to point at a scratch
 #   directory while trying the script out before trusting it with real root
 #   paths. HERMES_PRUNE_SERVICE_PATH, HERMES_PRUNE_TIMER_PATH do the same
-#   for the optional prune timer's unit files.
+#   for the optional prune timer's unit files, and HERMES_DIGEST_SERVICE_PATH,
+#   HERMES_DIGEST_TIMER_PATH for the optional digest timer's.
 
 set -euo pipefail
 
@@ -62,10 +71,16 @@ PRUNE_SERVICE_NAME="hermes-incident-prune"
 PRUNE_SERVICE_PATH="${HERMES_PRUNE_SERVICE_PATH:-/etc/systemd/system/${PRUNE_SERVICE_NAME}.service}"
 PRUNE_TIMER_PATH="${HERMES_PRUNE_TIMER_PATH:-/etc/systemd/system/${PRUNE_SERVICE_NAME}.timer}"
 
+DIGEST_SERVICE_NAME="hermes-incident-digest"
+DIGEST_SERVICE_PATH="${HERMES_DIGEST_SERVICE_PATH:-/etc/systemd/system/${DIGEST_SERVICE_NAME}.service}"
+DIGEST_TIMER_PATH="${HERMES_DIGEST_TIMER_PATH:-/etc/systemd/system/${DIGEST_SERVICE_NAME}.timer}"
+
 DRY_RUN=1
 UNINSTALL=0
 WITH_PRUNE_TIMER=0
 PRUNE_OLDER_THAN_DAYS=90
+WITH_DIGEST_TIMER=0
+DIGEST_DAYS=7
 WATCHDOG_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -81,8 +96,17 @@ while [ $# -gt 0 ]; do
       fi
       shift 2
       ;;
+    --with-digest-timer) WITH_DIGEST_TIMER=1; shift ;;
+    --digest-days)
+      DIGEST_DAYS="${2:-}"
+      if ! [[ "$DIGEST_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: --digest-days requires a positive whole number" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
     --help|-h)
-      grep '^#' "$0" | sed -n '2,50p' | sed 's/^# \{0,1\}//'
+      grep '^#' "$0" | sed -n '2,60p' | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) WATCHDOG_ARGS+=("$1"); shift ;;
@@ -129,6 +153,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
     plan "rm -f '${ENV_FILE}'"
     plan "systemctl disable --now ${PRUNE_SERVICE_NAME}.timer (if present)"
     plan "rm -f '${PRUNE_SERVICE_PATH}' '${PRUNE_TIMER_PATH}' (if present)"
+    plan "systemctl disable --now ${DIGEST_SERVICE_NAME}.timer (if present)"
+    plan "rm -f '${DIGEST_SERVICE_PATH}' '${DIGEST_TIMER_PATH}' (if present)"
     plan "systemctl daemon-reload"
     log ""
     log "Dry run - nothing was changed. Re-run with --yes to actually uninstall."
@@ -138,6 +164,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
     rm -f "${ENV_FILE}"
     systemctl disable --now "${PRUNE_SERVICE_NAME}.timer" 2>/dev/null || true
     rm -f "${PRUNE_SERVICE_PATH}" "${PRUNE_TIMER_PATH}"
+    systemctl disable --now "${DIGEST_SERVICE_NAME}.timer" 2>/dev/null || true
+    rm -f "${DIGEST_SERVICE_PATH}" "${DIGEST_TIMER_PATH}"
     systemctl daemon-reload
     log "Done."
   fi
@@ -168,6 +196,9 @@ log "  extra args:  ${WATCHDOG_ARGS[*]:-(none)}"
 if [ "$WITH_PRUNE_TIMER" -eq 1 ]; then
   log "  prune timer: daily, --older-than-days ${PRUNE_OLDER_THAN_DAYS}  (${PRUNE_TIMER_PATH})"
 fi
+if [ "$WITH_DIGEST_TIMER" -eq 1 ]; then
+  log "  digest timer: weekly (Mon 09:00), last ${DIGEST_DAYS} day(s)  (${DIGEST_TIMER_PATH})"
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
   log "  mode:        DRY RUN - nothing will be written. Pass --yes to actually install."
 fi
@@ -181,6 +212,7 @@ ENV_CONTENT="ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-REPLACE_ME}"
 [ -n "${PAGERDUTY_ROUTING_KEY:-}" ] && ENV_CONTENT+=$'\n'"PAGERDUTY_ROUTING_KEY=${PAGERDUTY_ROUTING_KEY}"
 [ -n "${GENERIC_WEBHOOK_URL:-}" ] && ENV_CONTENT+=$'\n'"GENERIC_WEBHOOK_URL=${GENERIC_WEBHOOK_URL}"
 [ -n "${GENERIC_WEBHOOK_TEMPLATE:-}" ] && ENV_CONTENT+=$'\n'"GENERIC_WEBHOOK_TEMPLATE=${GENERIC_WEBHOOK_TEMPLATE}"
+[ -n "${HERMES_HEARTBEAT_URL:-}" ] && ENV_CONTENT+=$'\n'"HERMES_HEARTBEAT_URL=${HERMES_HEARTBEAT_URL}"
 
 UNIT_CONTENT="[Unit]
 Description=Hermes Incident Commander - standalone watchdog
@@ -226,6 +258,31 @@ RandomizedDelaySec=1h
 WantedBy=timers.target
 "
 
+DIGEST_SERVICE_CONTENT="[Unit]
+Description=Hermes Incident Commander - weekly incident digest (triggered by ${DIGEST_SERVICE_NAME}.timer)
+
+[Service]
+Type=oneshot
+EnvironmentFile=${ENV_FILE}
+WorkingDirectory=${REPO_DIR}
+ExecStart=${PYTHON_BIN} -m monitor.incident_db --digest --days ${DIGEST_DAYS} --send
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=${RUN_AS_HOME}/.hermes
+"
+
+DIGEST_TIMER_CONTENT="[Unit]
+Description=Weekly Hermes Incident Commander incident digest
+
+[Timer]
+OnCalendar=Mon *-*-* 09:00:00
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
+"
+
 if [ "$DRY_RUN" -eq 1 ]; then
   plan "mkdir -p '${ENV_DIR}' && chmod 700 '${ENV_DIR}'"
   plan "write ${ENV_FILE} (chmod 600) with ANTHROPIC_API_KEY and any webhook/PagerDuty vars currently in your shell"
@@ -245,6 +302,17 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf '%s\n' "$PRUNE_TIMER_CONTENT"
     echo "----------------------------------------------------------------"
     plan "systemctl enable --now ${PRUNE_SERVICE_NAME}.timer"
+  fi
+  if [ "$WITH_DIGEST_TIMER" -eq 1 ]; then
+    plan "write ${DIGEST_SERVICE_PATH} with the following content:"
+    echo "----------------------------------------------------------------"
+    printf '%s\n' "$DIGEST_SERVICE_CONTENT"
+    echo "----------------------------------------------------------------"
+    plan "write ${DIGEST_TIMER_PATH} with the following content:"
+    echo "----------------------------------------------------------------"
+    printf '%s\n' "$DIGEST_TIMER_CONTENT"
+    echo "----------------------------------------------------------------"
+    plan "systemctl enable --now ${DIGEST_SERVICE_NAME}.timer"
   fi
   log ""
   log "Dry run complete. Nothing was changed. Re-run with --yes to actually install."
@@ -273,6 +341,16 @@ else
     log "+ enabled ${PRUNE_SERVICE_NAME}.timer (daily, --older-than-days ${PRUNE_OLDER_THAN_DAYS})"
   fi
 
+  if [ "$WITH_DIGEST_TIMER" -eq 1 ]; then
+    printf '%s\n' "$DIGEST_SERVICE_CONTENT" > "${DIGEST_SERVICE_PATH}"
+    log "+ wrote ${DIGEST_SERVICE_PATH}"
+    printf '%s\n' "$DIGEST_TIMER_CONTENT" > "${DIGEST_TIMER_PATH}"
+    log "+ wrote ${DIGEST_TIMER_PATH}"
+    systemctl daemon-reload
+    systemctl enable --now "${DIGEST_SERVICE_NAME}.timer"
+    log "+ enabled ${DIGEST_SERVICE_NAME}.timer (weekly, Mon 09:00, last ${DIGEST_DAYS} day(s))"
+  fi
+
   log ""
   log "Installed and started. Useful commands:"
   log "  systemctl status ${SERVICE_NAME}"
@@ -280,6 +358,9 @@ else
   if [ "$WITH_PRUNE_TIMER" -eq 1 ]; then
     log "  systemctl list-timers ${PRUNE_SERVICE_NAME}.timer"
     log "  systemctl start ${PRUNE_SERVICE_NAME}.service   # run a prune immediately, without waiting"
+  fi
+  if [ "$WITH_DIGEST_TIMER" -eq 1 ]; then
+    log "  systemctl start ${DIGEST_SERVICE_NAME}.service  # send a digest now, without waiting"
   fi
   log "  sudo ./scripts/install-watchdog.sh --uninstall --yes   # to remove it all later"
 fi

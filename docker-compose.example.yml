@@ -5,7 +5,9 @@
 #   docker compose up -d
 #
 # What a container can and can't see (details in README.md "Docker"):
-# - CPU and memory come from /proc, which reports host-wide numbers.
+# - CPU and memory come from /proc, which reports host-wide numbers. Add
+#   --metrics-source cgroup to watch this container's own usage against
+#   its limits instead (useful when it's one of several services here).
 # - Disk usage needs the host filesystem mounted read-only (below) and
 #   --disk-path pointing at it.
 # - systemd services can't be watched or restarted from inside a
@@ -26,6 +28,10 @@ services:
       - "9877"
       - --disk-path
       - /host
+      # - --metrics-source
+      # - cgroup
+      # - --heartbeat-url
+      # - https://hc-ping.com/your-uuid
       # - --config
       # - /config/watchdog.yaml
     volumes:

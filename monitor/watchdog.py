@@ -37,6 +37,8 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,7 +64,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from monitor import __version__
-from monitor.notifier import Notifier
+from monitor.notifier import CHANNELS, Notifier
 from monitor.prometheus_exporter import (
     record_incident,
     set_open_p0_escalations,
@@ -118,6 +120,27 @@ class WatchdogConfig:
     # Maximum reminders per P0 incident; 0 means no cap (keep reminding
     # every p0_renotify_minutes until the breach recovers).
     p0_renotify_max: int = 0
+    # Per-severity / per-category routing. A list of rules, checked in
+    # order; the first rule that matches decides which channels an alert
+    # goes to: {"severities": ["P0"], "categories": ["disk"], "channels":
+    # ["slack", "pagerduty"]}. "severities"/"categories" are optional (omit
+    # to match any). No rule matching means every configured channel - the
+    # same as having no routing at all. See route_channels().
+    notification_routing: list[dict[str, Any]] = field(default_factory=list)
+    # Dead-man's switch: an HTTP GET to this URL after every completed
+    # check (at most once per heartbeat_interval_seconds), for
+    # healthchecks.io / Uptime Kuma "push" / Better Stack heartbeats - so
+    # you find out when the watchdog itself stops, not just when the host
+    # breaches. Empty disables it; HERMES_HEARTBEAT_URL is used if this is
+    # empty. See send_heartbeat().
+    heartbeat_url: str = ""
+    heartbeat_interval_seconds: int = 300
+    # "host" (default): psutil host-wide CPU/memory. "cgroup": this
+    # process's own cgroup (v2 or v1) CPU/memory usage against its limits - what you
+    # want when the watchdog runs inside a container and should watch that
+    # container rather than the whole host. Disk is unaffected.
+    metrics_source: str = "host"
+    cgroup_root: str = "/sys/fs/cgroup"
 
     @classmethod
     def from_file(cls, path: str) -> WatchdogConfig:
@@ -255,6 +278,28 @@ def validate_config(path: str) -> tuple[list[str], list[str]]:
             "once per poll, so they will be sent less often than configured"
         )
 
+    _validate_routing(cfg.notification_routing, errors, warnings)
+
+    if not isinstance(cfg.heartbeat_url, str):
+        errors.append(f"'heartbeat_url' must be a string, got {cfg.heartbeat_url!r}")
+    elif cfg.heartbeat_url and not cfg.heartbeat_url.startswith(("http://", "https://")):
+        errors.append(f"'heartbeat_url' must start with http:// or https://, got {cfg.heartbeat_url!r}")
+    if not isinstance(cfg.heartbeat_interval_seconds, int) or isinstance(cfg.heartbeat_interval_seconds, bool) \
+            or cfg.heartbeat_interval_seconds < 0:
+        errors.append(
+            f"'heartbeat_interval_seconds' must be an integer >= 0, got {cfg.heartbeat_interval_seconds!r}"
+        )
+
+    if cfg.metrics_source not in METRICS_SOURCES:
+        errors.append(f"'metrics_source' must be one of {list(METRICS_SOURCES)}, got {cfg.metrics_source!r}")
+    elif cfg.metrics_source == "cgroup":
+        root = Path(str(cfg.cgroup_root))
+        if cgroup_version(root) is None:
+            warnings.append(
+                f"'metrics_source' is 'cgroup' but no readable cgroup v1/v2 hierarchy was found "
+                f"under {root} on this host - the watchdog will fall back to host-wide metrics"
+            )
+
     if not isinstance(cfg.quiet_hours, list):
         errors.append("'quiet_hours' must be a list of {start, end, days?} windows")
     else:
@@ -280,6 +325,86 @@ def validate_config(path: str) -> tuple[list[str], list[str]]:
 def restart_services_and_clean_dirs_present(cfg: WatchdogConfig) -> bool:
     allowlist = cfg.remediation_allowlist if isinstance(cfg.remediation_allowlist, dict) else {}
     return bool(allowlist.get("restart_services")) or bool(allowlist.get("clean_log_dirs"))
+
+
+METRICS_SOURCES = ("host", "cgroup")
+_ROUTING_SEVERITIES = ("P0", "P1", "P2", "P3")
+_ROUTING_CATEGORIES = ("cpu", "memory", "disk", "service", "network", "docker", "unknown")
+_CATEGORY_ALIASES = {"mem": "memory"}
+_ROUTING_RULE_KEYS = {"severities", "categories", "channels"}
+
+
+def _normalize_category(category: Any) -> str:
+    text = str(category).strip().lower()
+    return _CATEGORY_ALIASES.get(text, text)
+
+
+def _validate_routing(rules: Any, errors: list[str], warnings: list[str]) -> None:
+    if not isinstance(rules, list):
+        errors.append("'notification_routing' must be a list of {severities?, categories?, channels} rules")
+        return
+    catch_all_at: int | None = None
+    for i, rule in enumerate(rules):
+        label = f"notification_routing[{i}]"
+        if not isinstance(rule, dict):
+            errors.append(f"'{label}' must be a mapping with a 'channels' key")
+            continue
+        for key in rule:
+            if key not in _ROUTING_RULE_KEYS:
+                warnings.append(f"'{label}' has unknown key '{key}' (typo?) - it will be ignored")
+        channels = rule.get("channels")
+        if not isinstance(channels, list) or not all(isinstance(c, str) for c in channels):
+            errors.append(f"'{label}.channels' must be a list drawn from {list(CHANNELS)}")
+        else:
+            unknown = [c for c in channels if c not in CHANNELS]
+            if unknown:
+                errors.append(f"'{label}.channels' has unknown channel(s) {unknown}; valid: {list(CHANNELS)}")
+            if not channels:
+                warnings.append(f"'{label}' routes matching incidents to no channels - they will never notify anyone")
+        severities = rule.get("severities")
+        if severities is not None and (
+            not isinstance(severities, list) or not all(s in _ROUTING_SEVERITIES for s in severities)
+        ):
+            errors.append(f"'{label}.severities' must be a list drawn from {list(_ROUTING_SEVERITIES)}")
+        categories = rule.get("categories")
+        if categories is not None:
+            if not isinstance(categories, list) or not all(isinstance(c, str) for c in categories):
+                errors.append(f"'{label}.categories' must be a list of strings")
+            else:
+                for c in categories:
+                    if _normalize_category(c) not in _ROUTING_CATEGORIES:
+                        warnings.append(
+                            f"'{label}.categories' entry '{c}' is not a category the watchdog produces "
+                            f"({list(_ROUTING_CATEGORIES)}) - it will never match"
+                        )
+        if catch_all_at is not None:
+            warnings.append(
+                f"'{label}' can never match - 'notification_routing[{catch_all_at}]' above it "
+                "has no severities/categories and matches everything"
+            )
+        elif not severities and not categories:
+            catch_all_at = i
+
+
+def route_channels(cfg: WatchdogConfig, severity: str, category: str) -> list[str] | None:
+    """Returns the channel names an alert of this severity/category should
+    go to under `notification_routing`, or None for "every configured
+    channel" (no routing configured, or no rule matched). The first
+    matching rule wins. Malformed rules are skipped rather than raising,
+    so a config typo can never stop an alert from going out at all."""
+    rules = cfg.notification_routing if isinstance(cfg.notification_routing, list) else []
+    wanted_category = _normalize_category(category)
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("channels"), list):
+            continue
+        severities = rule.get("severities")
+        if severities and severity not in severities:
+            continue
+        categories = rule.get("categories")
+        if categories and wanted_category not in {_normalize_category(c) for c in categories}:
+            continue
+        return [c for c in rule["channels"] if c in CHANNELS]
+    return None
 
 
 def suggest_threshold(category: str, cfg: WatchdogConfig) -> dict[str, Any] | None:
@@ -411,12 +536,133 @@ class Metrics:
         }
 
 
+def _read_cgroup_file(root: Path, name: str) -> str:
+    return (root / name).read_text().strip()
+
+
+def cgroup_version(root: Path) -> int | None:
+    """2 for a unified cgroup v2 hierarchy, 1 for a legacy per-controller
+    v1 hierarchy, None if neither is readable under `root`."""
+    if (root / "cpu.stat").is_file() and (root / "memory.current").is_file():
+        return 2
+    if (root / "memory" / "memory.usage_in_bytes").is_file():
+        return 1
+    return None
+
+
+def _v1_controller_dir(root: Path, controller: str) -> Path:
+    # Distros mount cpu and cpuacct either separately or combined.
+    for name in (controller, "cpu,cpuacct", "cpuacct,cpu"):
+        if (root / name).is_dir():
+            return root / name
+    return root / controller
+
+
+def _cgroup_cpu_usage_usec(root: Path) -> int:
+    if cgroup_version(root) == 1:
+        nanoseconds = int(_read_cgroup_file(_v1_controller_dir(root, "cpuacct"), "cpuacct.usage"))
+        return nanoseconds // 1000
+    for line in _read_cgroup_file(root, "cpu.stat").splitlines():
+        key, _, value = line.partition(" ")
+        if key == "usage_usec":
+            return int(value)
+    raise ValueError("cpu.stat has no usage_usec line")
+
+
+def _cgroup_cpu_limit(root: Path) -> float:
+    """Number of CPUs this cgroup may use (its CFS quota / period), or
+    every CPU on the machine when unlimited or unreadable."""
+    try:
+        if cgroup_version(root) == 1:
+            cpu_dir = _v1_controller_dir(root, "cpu")
+            quota = int(_read_cgroup_file(cpu_dir, "cpu.cfs_quota_us"))
+            period = int(_read_cgroup_file(cpu_dir, "cpu.cfs_period_us"))
+            if quota > 0 and period > 0:
+                return quota / period
+        else:
+            quota, _, period = _read_cgroup_file(root, "cpu.max").partition(" ")
+            if quota != "max":
+                limit = int(quota) / int(period or 100000)
+                if limit > 0:
+                    return limit
+    except (OSError, ValueError):
+        pass
+    return float(os.cpu_count() or 1)
+
+
+def read_cgroup_cpu_percent(
+    root: Path, interval: float = 1.0, _sleep: Any = None, _monotonic: Any = None,
+) -> float:
+    """CPU usage of a cgroup (v2 or v1) as a percentage of its CPU limit,
+    sampled over `interval` seconds (the same 1s psutil.cpu_percent uses).
+    100% means the cgroup is using its whole quota. `_sleep`/`_monotonic`
+    are injectable for tests."""
+    sleep = _sleep or time.sleep
+    monotonic = _monotonic or time.monotonic
+    start_usage, start_t = _cgroup_cpu_usage_usec(root), monotonic()
+    sleep(interval)
+    end_usage, end_t = _cgroup_cpu_usage_usec(root), monotonic()
+    elapsed_usec = max((end_t - start_t) * 1_000_000, 1.0)
+    percent = (end_usage - start_usage) / (elapsed_usec * _cgroup_cpu_limit(root)) * 100
+    return round(min(max(percent, 0.0), 100.0), 1)
+
+
+def _host_memory_total() -> int:
+    if PSUTIL_AVAILABLE:
+        return int(psutil.virtual_memory().total)
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+
+
+def read_cgroup_mem_percent(root: Path) -> float:
+    """Memory usage of a cgroup (v2 or v1) as a percentage of its limit.
+    Like `docker stats`, reclaimable page cache (inactive_file) is not
+    counted as used. An unlimited cgroup (v2 "max", or v1's huge sentinel
+    value) is measured against total host memory."""
+    version = cgroup_version(root)
+    if version == 1:
+        mem_dir = root / "memory"
+        current = int(_read_cgroup_file(mem_dir, "memory.usage_in_bytes"))
+        stat_dir, inactive_key = mem_dir, "total_inactive_file"
+        raw_limit = _read_cgroup_file(mem_dir, "memory.limit_in_bytes")
+    else:
+        current = int(_read_cgroup_file(root, "memory.current"))
+        stat_dir, inactive_key = root, "inactive_file"
+        raw_limit = _read_cgroup_file(root, "memory.max") if (root / "memory.max").exists() else "max"
+    try:
+        for line in _read_cgroup_file(stat_dir, "memory.stat").splitlines():
+            key, _, value = line.partition(" ")
+            if key == inactive_key:
+                current = max(current - int(value), 0)
+                break
+    except (OSError, ValueError):
+        pass
+    host_total = _host_memory_total()
+    limit = host_total if raw_limit == "max" else min(int(raw_limit), host_total)
+    return round(current / limit * 100, 1) if limit > 0 else 0.0
+
+
+_cgroup_fallback_warned = False
+
+
 def collect_metrics(cfg: WatchdogConfig) -> Metrics:
+    global _cgroup_fallback_warned
     if not PSUTIL_AVAILABLE:
         raise RuntimeError("psutil is required for the watchdog (`pip install psutil`)")
 
-    cpu = psutil.cpu_percent(interval=1)
-    mem = psutil.virtual_memory().percent
+    cpu = mem = None
+    if cfg.metrics_source == "cgroup":
+        root = Path(cfg.cgroup_root)
+        try:
+            cpu = read_cgroup_cpu_percent(root)
+            mem = read_cgroup_mem_percent(root)
+        except (OSError, ValueError) as exc:
+            cpu = mem = None
+            if not _cgroup_fallback_warned:
+                print(f"  !! cgroup metrics unavailable under {root} ({exc}) - using host-wide metrics")
+                _cgroup_fallback_warned = True
+    if cpu is None or mem is None:
+        cpu = psutil.cpu_percent(interval=1)
+        mem = psutil.virtual_memory().percent
     disk = psutil.disk_usage(cfg.disk_path).percent
 
     failed: list[str] = []
@@ -439,6 +685,45 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
         disk_percent=disk,
         failed_services=failed,
     )
+
+
+# ---------------------------------------------------------------------------
+# Dead-man's switch heartbeat
+# ---------------------------------------------------------------------------
+
+_last_heartbeat_at = 0.0
+
+
+def heartbeat_target(cfg: WatchdogConfig) -> str:
+    url = cfg.heartbeat_url if isinstance(cfg.heartbeat_url, str) else ""
+    return url or os.environ.get("HERMES_HEARTBEAT_URL", "")
+
+
+def send_heartbeat(cfg: WatchdogConfig, force: bool = False, quiet: bool = False) -> bool:
+    """Pings the configured heartbeat URL (an HTTP GET, no body, no data
+    about the host) to say "the watchdog completed a check". Rate-limited
+    to once per heartbeat_interval_seconds within one process. Returns
+    True if a ping was sent successfully. Never raises - a heartbeat
+    monitor being down must not affect monitoring itself."""
+    global _last_heartbeat_at
+    url = heartbeat_target(cfg)
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    interval = cfg.heartbeat_interval_seconds if isinstance(cfg.heartbeat_interval_seconds, int) else 300
+    now = time.monotonic()
+    if not force and _last_heartbeat_at and now - _last_heartbeat_at < interval:
+        return False
+    _last_heartbeat_at = now
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": f"hermes-incident-commander/{__version__}"}, method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        if not quiet:
+            print(f"  !! Heartbeat to {url.split('?')[0]} failed: {exc}")
+        return False
 
 
 def _maybe_update_baseline(cfg: WatchdogConfig, metrics: Metrics) -> None:
@@ -835,11 +1120,15 @@ def check_p0_escalations(
         if reference is None or (now - reference).total_seconds() < renotify_minutes * 60:
             continue
 
+        category = entry.get("category", "incident")
+        channels = route_channels(cfg, "P0", category)
+        if channels == []:
+            continue
+
         first_seen = _parse_iso(entry.get("first_seen", ""))
         open_minutes = (now - first_seen).total_seconds() / 60 if first_seen else 0.0
         reminders += 1
         cap = f"/{max_reminders}" if max_reminders > 0 else ""
-        category = entry.get("category", "incident")
         notifier.send_alert(
             severity="P0",
             title_text=f"{category} still unresolved (reminder {reminders}{cap})",
@@ -850,6 +1139,7 @@ def check_p0_escalations(
                 f"Report: {entry.get('report', 'n/a')}"
             ),
             dedup_key=dedup_key,
+            channels=channels,
         )
         entry["reminders"] = reminders
         entry["last_notified"] = metrics.timestamp
@@ -1054,6 +1344,10 @@ def handle_incident(
         since = pending_quiet.pop(category, {}).get("since", "an earlier quiet-hours window")
         _save_pending_quiet_notices(pending_quiet)
 
+    channels = route_channels(cfg, severity, category)
+    if suppress_reason is None and channels == []:
+        suppress_reason = f"notification_routing sends {severity} '{category}' incidents to no channels"
+
     notified = False
     if notifier.configured and suppress_reason is None:
         detail = (
@@ -1071,6 +1365,7 @@ def handle_incident(
             title_text=category,
             detail=detail,
             dedup_key=dedup_key,
+            channels=channels,
         )
         notified = True
     elif notifier.configured and not quiet:
@@ -1105,6 +1400,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     if not breached_any:
         if not dry_run:
             check_p0_escalations(metrics, breaches, cfg, notifier, quiet=quiet)
+            send_heartbeat(cfg, quiet=quiet)
         return None
 
     diagnosis = safe_triage(metrics, breaches, cfg)
@@ -1115,6 +1411,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     )
     if not dry_run:
         check_p0_escalations(metrics, breaches, cfg, notifier, quiet=quiet)
+        send_heartbeat(cfg, quiet=quiet)
     return report_path
 
 
@@ -1166,6 +1463,7 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
         # deliberately stops a still-breaching P0 from re-triggering, and
         # this is what makes sure it doesn't go quiet for the whole cooldown.
         check_p0_escalations(metrics, breaches, cfg, notifier)
+        send_heartbeat(cfg)
 
         iterations += 1
         if max_iterations is not None and iterations >= max_iterations:
@@ -1226,6 +1524,17 @@ def main() -> None:
         "--print-example-config", action="store_true",
         help="Print the annotated example config (shipped inside the package) and exit - "
              "e.g. `hermes-ic-watchdog --print-example-config > watchdog.yaml`",
+    )
+    parser.add_argument(
+        "--metrics-source", choices=list(METRICS_SOURCES), default=None,
+        help="'host' (default): host-wide CPU/memory. 'cgroup': this container's own cgroup (v1 or v2) "
+             "CPU/memory usage against its limits.",
+    )
+    parser.add_argument(
+        "--heartbeat-url", default=None,
+        help="Dead-man's switch: GET this URL after every completed check (at most once per "
+             "heartbeat_interval_seconds), e.g. a healthchecks.io or Uptime Kuma push URL. "
+             "Also read from HERMES_HEARTBEAT_URL.",
     )
     parser.add_argument("--cpu-threshold", type=float, default=None)
     parser.add_argument("--mem-threshold", type=float, default=None)
@@ -1288,6 +1597,10 @@ def main() -> None:
         cfg.disk_path = args.disk_path
     if args.interval is not None:
         cfg.poll_interval_seconds = args.interval
+    if args.metrics_source is not None:
+        cfg.metrics_source = args.metrics_source
+    if args.heartbeat_url is not None:
+        cfg.heartbeat_url = args.heartbeat_url
 
     notifier = Notifier() if not args.no_notify else Notifier(discord_webhook_url="", slack_webhook_url="")
 

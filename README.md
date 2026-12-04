@@ -16,7 +16,31 @@ no Hermes installation required.
 
 ---
 
-## What's New in 2.9.0
+## What's New in 2.10.0
+
+- 🧭 **Notification routing** - send P0s to PagerDuty + Teams, disk
+  incidents only to Slack, and everything else everywhere, with a few
+  lines of `notification_routing` config. First matching rule wins;
+  `--validate-config` catches unknown channels, impossible severities,
+  rules that can never match, and rules that would silence alerts.
+- 💓 **Dead-man's switch heartbeat** - `heartbeat_url` (or
+  `HERMES_HEARTBEAT_URL`) pings healthchecks.io / Uptime Kuma / Better
+  Stack after every completed check, so you hear about it when the
+  watchdog itself stops, not just when the host breaches.
+- 📦 **Container-aware metrics** - `--metrics-source cgroup` watches the
+  container's own CPU/memory against its limits (cgroup v1 and v2, same
+  memory accounting as `docker stats`) instead of host-wide numbers.
+- 📰 **Incident digest** - `hermes-ic digest` summarizes the last N days
+  against the N days before (trend, severity/category breakdown, busiest
+  hour, categories that keep coming back, most recent incidents);
+  `--send` posts it to your chat channels (never PagerDuty), and
+  `install-watchdog.sh --with-digest-timer` schedules it weekly.
+- ⌨️ **`hermes-ic` command** - one entry point:
+  `hermes-ic watch | db | digest | dashboard | notify-test | version`. The
+  `hermes-ic-*` scripts keep working.
+
+<details>
+<summary><b>2.9.0</b></summary>
 
 - 📦 **`pip install hermes-incident-commander`** and **`docker run
   ghcr.io/lethe044/hermes-incident-commander`** - every GitHub Release now
@@ -53,6 +77,8 @@ no Hermes installation required.
 - 🧰 `--version` on every CLI, `--print-example-config` (the annotated
   example config ships inside the wheel), and `--metrics-host` for
   containers.
+
+</details>
 
 <details>
 <summary><b>Earlier releases</b> (2.0.0 - 2.8.0)</summary>
@@ -174,9 +200,10 @@ never restarts or deletes anything unless you opt in with an allow-list):
 # 1. From PyPI
 pip install hermes-incident-commander
 export ANTHROPIC_API_KEY=sk-ant-...
-hermes-ic-watchdog --once                                   # one check, then exit
-hermes-ic-watchdog --print-example-config > watchdog.yaml   # annotated config to edit
-hermes-ic-watchdog --config watchdog.yaml --validate-config
+hermes-ic watch --once                                      # one check, then exit
+hermes-ic watch --print-example-config > watchdog.yaml      # annotated config to edit
+hermes-ic watch --config watchdog.yaml --validate-config
+hermes-ic digest                                            # what happened this week?
 
 # 2. With Docker (multi-arch image from GitHub Container Registry)
 docker run -d --name hermes-watchdog \
@@ -288,9 +315,18 @@ python -m monitor.watchdog --config monitor/watchdog_config.yaml --auto-remediat
 # Also serve Prometheus-format metrics at http://127.0.0.1:9877/metrics
 python -m monitor.watchdog --metrics-port 9877
 
-# Installed from PyPI? Every module also has a console script:
-#   hermes-ic-watchdog, hermes-ic-search, hermes-ic-dashboard, hermes-ic-notify-test
-hermes-ic-watchdog --version
+# Installed from PyPI? Everything is also under one command:
+#   hermes-ic watch | db | digest | dashboard | notify-test | version
+# (the older hermes-ic-watchdog / hermes-ic-search / ... scripts still work)
+hermes-ic version
+
+# Weekly summary: trend vs the previous week, breakdowns, recurring categories
+python -m monitor.incident_db --digest --days 7
+python -m monitor.incident_db --digest --days 7 --send    # post to your chat channels
+
+# Dead-man's switch + container-aware metrics
+python -m monitor.watchdog --heartbeat-url https://hc-ping.com/your-uuid
+python -m monitor.watchdog --metrics-source cgroup      # inside a container
 
 # Learn a per-hour baseline so a predictable nightly batch job doesn't page you
 python -m monitor.watchdog --adaptive-thresholds
@@ -312,6 +348,7 @@ python -m monitor.watchdog --config monitor/watchdog_config.yaml --validate-conf
 ./scripts/install-watchdog.sh
 sudo ./scripts/install-watchdog.sh --yes --auto-remediate --adaptive-thresholds
 sudo ./scripts/install-watchdog.sh --yes --with-prune-timer --prune-older-than-days 90
+sudo ./scripts/install-watchdog.sh --yes --with-digest-timer --digest-days 7
 ```
 
 Unlike the demo/training environment, the watchdog **never gives the model
@@ -398,6 +435,44 @@ limit), the watchdog doesn't crash: it writes the incident with a
 rule-based diagnosis (a failed watched service is P1, a resource threshold
 is P2), notifies as usual, and never runs auto-remediation on it.
 
+By default every alert goes to every channel you've configured. To be
+more selective, add `notification_routing` - rules checked top to bottom,
+first match wins, and anything that matches no rule still goes everywhere
+(so a gap in your rules can never silently drop an alert):
+
+```yaml
+notification_routing:
+  - severities: [P0]
+    channels: [pagerduty, teams]      # pages go to the on-call tools
+  - categories: [disk]
+    channels: [slack]                 # disk noise stays in Slack
+  - severities: [P3]
+    channels: []                      # P3s: report + index only, no notification
+```
+
+Channels are `discord`, `slack`, `teams`, `pagerduty` and `generic`.
+Routing applies to P0 reminders too. `--validate-config` flags unknown
+channels or severities, categories the watchdog never produces, rules
+that can never match because a catch-all rule above them already does,
+and rules that route to no channels.
+
+Monitoring needs monitoring: if the watchdog process dies, nothing pages
+you. Point `heartbeat_url` (or `HERMES_HEARTBEAT_URL`, or
+`--heartbeat-url`) at a [healthchecks.io](https://healthchecks.io), Uptime
+Kuma "push" or Better Stack heartbeat URL and the watchdog sends a plain
+`GET` after every completed check (at most once per
+`heartbeat_interval_seconds`, default 300). When the pings stop, that
+service alerts you. The ping carries no data about your host.
+
+`--digest` (or `hermes-ic digest`) answers "how was this week?": incidents
+in the last `--days` days and the change from the period before, the
+severity and category breakdown, how many were auto-remediated, the
+busiest hour of day, categories that came back 3+ times (worth a real fix
+or a threshold review), and the most recent incidents. `--format markdown`
+for a wiki page, `--format json` for a script, and `--send` to post the
+plain-text version to Discord/Slack/Teams/the generic webhook - never to
+PagerDuty, since a digest is a report, not an incident.
+
 Every incident is also indexed by `monitor/incident_db.py` (SQLite, with a
 full-text search index when your Python's SQLite has FTS5 - falling back to
 a plain `LIKE` scan otherwise) so "have we seen this before?" works without
@@ -479,7 +554,11 @@ dropped, `no-new-privileges`, port published on localhost only).
 
 What a container can and can't see:
 
-- **CPU and memory** come from `/proc`, which reports host-wide numbers.
+- **CPU and memory** come from `/proc`, which reports host-wide numbers -
+  or, with `--metrics-source cgroup`, from the container's own cgroup
+  (v1 or v2): usage against its `--cpus`/`--memory` limits, with the same
+  memory accounting as `docker stats`. Use that when the watchdog should
+  watch one container rather than the whole host.
 - **Disk** needs the host filesystem mounted read-only (`-v /:/host:ro`)
   and `--disk-path /host`; otherwise you're measuring the container's own
   overlay filesystem.
@@ -575,13 +654,14 @@ graph LR
     MON --> NOTIFY["🐍 notifier.py<br/>← Discord / Slack / Teams / PagerDuty / webhook, with retry"]
     MON --> DASH["🐍 dashboard.py<br/>← offline HTML dashboard + search"]
     MON --> PROM["🐍 prometheus_exporter.py<br/>← optional /metrics endpoint"]
-    MON --> IDB["🐍 incident_db.py<br/>← SQLite + full-text search"]
+    MON --> IDB["🐍 incident_db.py<br/>← SQLite search, stats, digest, prune"]
     MON --> BASE["🐍 baseline.py<br/>← time-of-day-aware thresholds"]
     MON --> FLAP["🐍 flapping.py<br/>← repeated-incident detection"]
+    MON --> CLI["🐍 cli.py<br/>← the hermes-ic command"]
 
     SCRIPTS --> INSTALL["🔧 install-watchdog.sh<br/>← one-command systemd install, dry-run by default"]
 
-    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 269 pytest cases"]
+    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 333 pytest cases"]
 
     DOCS --> SETUP["📄 SETUP.md"]
     DOCS --> WRITEUP["📄 WRITEUP.md"]
@@ -603,6 +683,7 @@ graph LR
     style IDB fill:#1a4731,color:#fff
     style BASE fill:#1a4731,color:#fff
     style FLAP fill:#1a4731,color:#fff
+    style CLI fill:#1a4731,color:#fff
     style INSTALL fill:#7b2d00,color:#fff
     style CIWORKFLOW fill:#2d2d2d,color:#fff
     style PUBWORKFLOW fill:#2d2d2d,color:#fff
@@ -706,12 +787,14 @@ pip install pytest pytest-asyncio psutil
 # Fast sanity check, no dependencies beyond the stdlib + pyyaml
 python environments/incident_env.py --smoke-test
 
-# Run full test suite (269 tests: scenarios, reward function, skill file,
+# Run full test suite (333 tests: scenarios, reward function, skill file,
 # demo script, notifier incl. Teams MessageCard/Adaptive Card + PagerDuty +
 # retry/backoff + generic webhook w/ custom templates, watchdog dry-run/
 # resolve wiring/--validate-config/notification throttling/quiet hours +
 # still-ongoing notice in both --once and long-running mode, P0
-# escalation reminders, triage-failure fallback, Prometheus exporter incl.
+# escalation reminders, triage-failure fallback, notification routing,
+# heartbeat, cgroup v1/v2 metrics, incident digest, the hermes-ic command,
+# Prometheus exporter incl.
 # counters/staleness/Grafana-dashboard consistency, incident
 # search + stats + prune/archive (SQLite/FTS + CSV/JSON export), adaptive
 # baseline, flapping detection + threshold suggestion, dashboard incl.

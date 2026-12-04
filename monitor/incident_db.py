@@ -26,6 +26,9 @@ Usage:
     python -m monitor.incident_db --prune --older-than-days 90           # dry run
     python -m monitor.incident_db --prune --older-than-days 90 --yes     # actually remove
     python -m monitor.incident_db --prune --older-than-days 90 --archive /backup/incidents --yes
+    python -m monitor.incident_db --digest                 # last 7 days vs the 7 before
+    python -m monitor.incident_db --digest --days 1 --format markdown
+    python -m monitor.incident_db --digest --send          # post it to the configured channels
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import io
 import json
 import shutil
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -404,6 +408,125 @@ def format_stats(stats: dict[str, Any], fmt: str = "text") -> str:
     return "\n".join(lines)
 
 
+def _window_rows(conn: sqlite3.Connection, start: datetime, end: datetime) -> list[dict[str, Any]]:
+    rows = []
+    for row in conn.execute(
+        "SELECT timestamp, severity, category, root_cause, report_file, auto_remediated FROM incidents"
+    ):
+        dt = _parse_ts(row["timestamp"])
+        if dt is not None and start <= dt < end:
+            rows.append({**dict(row), "_dt": dt})
+    return rows
+
+
+def compute_digest(
+    days: int = 7, conn: sqlite3.Connection | None = None, now: datetime | None = None,
+) -> dict[str, Any]:
+    """Summarizes the last `days` days of incidents and compares them with
+    the `days` days before that: totals and the change, breakdown by
+    severity and category, how many were auto-remediated, the busiest hour
+    of day (UTC), categories that keep coming back (3+ in the window), and
+    the most recent incidents. Read-only. `now` is injectable for tests."""
+    own_conn = conn is None
+    conn = conn or get_connection()
+    conn.row_factory = sqlite3.Row
+    end = now or datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    previous_start = start - timedelta(days=days)
+
+    current = _window_rows(conn, start, end)
+    previous_total = len(_window_rows(conn, previous_start, start))
+
+    by_severity: dict[str, int] = {}
+    by_category: dict[str, int] = {}
+    by_hour: dict[int, int] = {}
+    for r in current:
+        sev = r["severity"] or "unknown"
+        cat = r["category"] or "unknown"
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        by_category[cat] = by_category.get(cat, 0) + 1
+        by_hour[r["_dt"].hour] = by_hour.get(r["_dt"].hour, 0) + 1
+
+    busiest_hour = None
+    if by_hour:
+        hour = max(sorted(by_hour), key=lambda h: by_hour[h])
+        busiest_hour = {"hour_utc": hour, "count": by_hour[hour]}
+
+    recent = sorted(current, key=lambda r: r["_dt"], reverse=True)[:5]
+    result = {
+        "days": days,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "total": len(current),
+        "previous_total": previous_total,
+        "change": len(current) - previous_total,
+        "by_severity": dict(sorted(by_severity.items(), key=lambda kv: (_SEVERITY_ORDER.get(kv[0], 99), kv[0]))),
+        "by_category": dict(sorted(by_category.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "auto_remediated": sum(1 for r in current if r["auto_remediated"]),
+        "busiest_hour": busiest_hour,
+        "recurring_categories": [c for c, n in sorted(by_category.items(), key=lambda kv: (-kv[1], kv[0])) if n >= 3],
+        "recent": [
+            {k: r[k] for k in ("timestamp", "severity", "category", "root_cause", "report_file")}
+            for r in recent
+        ],
+    }
+    if own_conn:
+        conn.close()
+    return result
+
+
+def format_digest(digest: dict[str, Any], fmt: str = "text") -> str:
+    """Renders compute_digest() output as `text` (plain, safe to post to
+    any chat channel), `markdown` (for a file or wiki page), or `json`."""
+    if fmt == "json":
+        return json.dumps(digest, indent=2)
+
+    md = fmt == "markdown"
+    days = digest["days"]
+    lines: list[str] = []
+    if md:
+        lines.append(f"# Incident digest - last {days} day(s)")
+        lines.append("")
+        lines.append(f"_{digest['start'][:16]} to {digest['end'][:16]} UTC_")
+        lines.append("")
+
+    if digest["total"] == 0:
+        lines.append(
+            f"No incidents in the last {days} day(s)"
+            + (f" (down from {digest['previous_total']} the {days} day(s) before)." if digest["previous_total"] else ".")
+        )
+        return "\n".join(lines)
+
+    change = digest["change"]
+    trend = "no change" if change == 0 else (f"up {change}" if change > 0 else f"down {-change}")
+    bullet = "- " if md else ""
+    lines.append(
+        f"{bullet}{digest['total']} incident(s) in the last {days} day(s) "
+        f"({trend} vs the previous {days} day(s): {digest['previous_total']})"
+    )
+    sev = ", ".join(f"{k}: {v}" for k, v in digest["by_severity"].items())
+    cat = ", ".join(f"{k}: {v}" for k, v in digest["by_category"].items())
+    lines.append(f"{bullet}By severity: {sev}")
+    lines.append(f"{bullet}By category: {cat}")
+    lines.append(f"{bullet}Auto-remediated: {digest['auto_remediated']} of {digest['total']}")
+    if digest["busiest_hour"]:
+        bh = digest["busiest_hour"]
+        lines.append(f"{bullet}Busiest hour: {bh['hour_utc']:02d}:00 UTC ({bh['count']} incident(s))")
+    if digest["recurring_categories"]:
+        lines.append(
+            f"{bullet}Keeps coming back (3+ times): {', '.join(digest['recurring_categories'])} - "
+            "worth a root-cause fix or a threshold review"
+        )
+    lines.append("")
+    lines.append("## Most recent" if md else "Most recent:")
+    for r in digest["recent"]:
+        cause = (r["root_cause"] or "").replace("\n", " ")
+        if len(cause) > 120:
+            cause = cause[:117] + "..."
+        lines.append(f"- {r['timestamp'][:16]} {r['severity']} {r['category']}: {cause}")
+    return "\n".join(lines)
+
+
 def find_prunable(older_than_days: int, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     """Returns the incidents (timestamp + report_file) older than
     `older_than_days` - what --prune would remove. Read-only; actual
@@ -530,9 +653,20 @@ def main() -> None:
              "last 7/30 days, busiest category)",
     )
     parser.add_argument(
-        "--format", choices=["text", "json", "csv"], default="text",
-        help="Output format for --search/--stats results (default: text). "
-             "json/csv are meant to be piped into a report or another tool.",
+        "--digest", action="store_true",
+        help="Summarize the last --days days (vs the --days days before): totals, severity/"
+             "category breakdown, busiest hour, recurring categories, most recent incidents",
+    )
+    parser.add_argument("--days", type=int, default=7, help="Window for --digest in days (default: 7)")
+    parser.add_argument(
+        "--send", action="store_true",
+        help="With --digest, also post it to every configured notification channel "
+             "(Discord/Slack/Teams/generic webhook - never PagerDuty)",
+    )
+    parser.add_argument(
+        "--format", choices=["text", "json", "csv", "markdown"], default="text",
+        help="Output format (default: text). --search/--stats: text/json/csv. "
+             "--digest: text/json/markdown.",
     )
     parser.add_argument(
         "--prune", action="store_true",
@@ -555,9 +689,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if not args.sync and not args.search and not args.stats and not args.prune:
+    if not args.sync and not args.search and not args.stats and not args.prune and not args.digest:
         parser.print_help()
         return
+    if args.send and not args.digest:
+        parser.error("--send only works together with --digest")
+    if args.days < 1:
+        parser.error("--days must be at least 1")
+    if args.format == "markdown" and (args.search or args.stats):
+        parser.error("--format markdown is only supported for --digest")
+    if args.format == "csv" and args.digest:
+        parser.error("--format csv is not supported for --digest (use json or markdown)")
 
     conn = get_connection()
     try:
@@ -573,6 +715,27 @@ def main() -> None:
 
         if args.stats:
             print(format_stats(compute_stats(conn), fmt=args.format))
+
+        if args.digest:
+            sync(conn)  # cheap and idempotent - make sure the digest sees every incident
+            digest = compute_digest(args.days, conn=conn)
+            print(format_digest(digest, fmt=args.format))
+            if args.send:
+                from monitor.notifier import Notifier
+                notifier = Notifier()
+                if not notifier.configured:
+                    print("Error: --send needs at least one notification channel configured "
+                          "(DISCORD_WEBHOOK_URL, SLACK_WEBHOOK_URL, TEAMS_WEBHOOK_URL or GENERIC_WEBHOOK_URL).",
+                          file=sys.stderr)
+                    raise SystemExit(1)
+                results = notifier.send_digest(format_digest(digest, fmt="text"), days=args.days)
+                for r in results:
+                    print(f"[{'OK' if r.ok else 'FAILED'}] {r.channel}: {r.detail}", file=sys.stderr)
+                if not results:
+                    print("Error: no non-PagerDuty channel configured to send the digest to.", file=sys.stderr)
+                    raise SystemExit(1)
+                if not all(r.ok for r in results):
+                    raise SystemExit(1)
 
         if args.prune:
             result = prune(args.older_than_days, yes=args.yes, archive_dir=args.archive, conn=conn)

@@ -59,6 +59,27 @@ change this model, and don't:
   an alert for a still-breaching P0 using the stored diagnosis. It never
   calls Claude again and never re-runs remediation.
 
+The 2.10.0 additions are likewise read-only or outbound-notification-only:
+
+- **Notification routing** only narrows which channels an alert goes to.
+  An incident that matches no rule still goes to every channel, so a
+  routing gap can't silently drop an alert; routing an incident to no
+  channels is an explicit choice that `--validate-config` warns about.
+  Routing never affects detection, reports, the index or remediation.
+- **The heartbeat** is a plain HTTP `GET` to a URL you configure, with no
+  body and no host data (only a `User-Agent` naming the tool and
+  version). Non-`http(s)` URLs are ignored, failures never affect
+  monitoring, and nothing is ever read from the response. Treat the URL
+  as a secret: anyone holding it could ping it and mask a dead watchdog.
+- **cgroup metrics** (`--metrics-source cgroup`) only read files under
+  `cgroup_root` (`/sys/fs/cgroup` by default).
+- **The digest** (`--digest --send`, and the optional weekly timer from
+  `install-watchdog.sh --with-digest-timer`) only reads the local incident
+  index and posts a summary - including root-cause text, like any alert -
+  to your chat channels. It never pages PagerDuty and never remediates.
+- **`hermes-ic`** is a thin dispatcher to the existing modules' own
+  command-line handling; it adds no capability of its own.
+
 ### What could still go wrong
 
 - A misconfigured allow-list (e.g. listing a critical service under
@@ -72,7 +93,9 @@ change this model, and don't:
 - API keys, webhook URLs, and the PagerDuty routing key should be set via
   environment variables (`ANTHROPIC_API_KEY`, `DISCORD_WEBHOOK_URL`,
   `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `PAGERDUTY_ROUTING_KEY`,
-  `GENERIC_WEBHOOK_URL`) - never commit them. See `.env.example`.
+  `GENERIC_WEBHOOK_URL`, `HERMES_HEARTBEAT_URL`) - never commit them. See
+  `.env.example`. `install-watchdog.sh` copies all of them into its
+  root-only EnvironmentFile.
 - A PagerDuty routing key only lets `monitor/notifier.py` trigger/resolve
   events on the single service it's bound to via PagerDuty's Events API v2 -
   it cannot read or modify anything else in your PagerDuty account.
