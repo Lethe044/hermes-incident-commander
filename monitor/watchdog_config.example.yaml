@@ -79,3 +79,29 @@ model: "claude-sonnet-4-20250514"
 # against its limits (cgroup v1 or v2) instead of host-wide numbers.
 # metrics_source: cgroup        # default: host
 # cgroup_root: /sys/fs/cgroup
+
+# Optional: synthetic checks, run on every poll. Any failure is an
+# "endpoint" breach (category "network"). HTTP checks only ever send a GET;
+# expect_status defaults to any 2xx/3xx; contains is matched against the
+# first 1 MiB of the response; timeout_seconds defaults to 5 (max 60).
+# http_checks:
+#   - name: shop
+#     url: https://shop.example.com/health
+#     expect_status: 200
+#     contains: '"status":"ok"'
+# tcp_checks:
+#   - name: postgres
+#     host: 127.0.0.1
+#     port: 5432
+
+# Optional: processes that must be running (matched by process name or the
+# basename of argv[0]) - for hosts and containers without systemd. A
+# missing one is a "process" breach (category "service").
+# watched_processes: [postgres, gunicorn]
+
+# Optional: incident-storm protection. At most this many notifications per
+# rolling hour (0 = unlimited). Exempt severities always go out. The next
+# notification that does go out says how many were held back; reports and
+# the index always record everything.
+# max_notifications_per_hour: 20
+# rate_limit_exempt_severities: [P0]

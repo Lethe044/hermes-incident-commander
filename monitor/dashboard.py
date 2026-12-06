@@ -24,7 +24,7 @@ import json
 import re
 import webbrowser
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -93,7 +93,9 @@ def bar_svg(counts: Counter, width: int = 480, height: int = 160) -> str:
     bars = []
     for i, sev in enumerate(severities):
         count = counts.get(sev, 0)
-        bar_h = int((count / max_count) * (height - 30))
+        # 20px below for the P0-P3 labels, 24px above so the tallest bar's
+        # count label isn't clipped by the top of the SVG.
+        bar_h = int((count / max_count) * (height - 44))
         x = i * (width // len(severities)) + bar_w // 2
         y = height - bar_h - 20
         color = SEVERITY_COLOR[sev]
@@ -242,7 +244,79 @@ def category_svg(records: list[dict[str, Any]], width: int = 480, max_categories
     )
 
 
-def render_html(records: list[dict[str, Any]]) -> str:
+def _aware(ts: Any) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def week_summary(
+    records: list[dict[str, Any]], days: int = 7, now: datetime | None = None,
+) -> dict[str, Any]:
+    """The same week-over-week view as `incident_db.py --digest`, computed
+    straight from the dashboard's records: incidents in the last `days`
+    days, the `days` before that, the change, and categories that came
+    back 3+ times in the window. Records with unparseable timestamps are
+    ignored."""
+    end = now or datetime.now(timezone.utc)
+    start, previous_start = end - timedelta(days=days), end - timedelta(days=2 * days)
+    current: list[dict[str, Any]] = []
+    previous = 0
+    for r in records:
+        dt = _aware(r.get("timestamp", ""))
+        if dt is None:
+            continue
+        if start <= dt < end:
+            current.append(r)
+        elif previous_start <= dt < start:
+            previous += 1
+    by_category = Counter(str(r.get("category") or "unknown") for r in current)
+    return {
+        "days": days,
+        "total": len(current),
+        "previous_total": previous,
+        "change": len(current) - previous,
+        "recurring_categories": sorted(
+            (c for c, n in by_category.items() if n >= 3), key=lambda c: (-by_category[c], c)
+        ),
+        "recurring_counts": dict(by_category),
+    }
+
+
+def week_panel(summary: dict[str, Any]) -> str:
+    """Renders week_summary() as a small panel. Recurring categories are
+    clickable and filter the incidents table, like the category chart."""
+    change = summary["change"]
+    if change > 0:
+        trend = f'<span style="color:{SEVERITY_COLOR["P0"]}">▲ {change} more</span>'
+    elif change < 0:
+        trend = f'<span style="color:#3fb950">▼ {-change} fewer</span>'
+    else:
+        trend = '<span style="color:#8b949e">no change</span>'
+    days = summary["days"]
+    lines = [
+        f'<div class="week-headline"><span class="week-total">{summary["total"]}</span> '
+        f'incident(s) in the last {days} days · {trend} than the {days} days before '
+        f'({summary["previous_total"]})</div>'
+    ]
+    if summary["recurring_categories"]:
+        chips = "".join(
+            f'<button type="button" class="chip" onclick="filterByCategory({html.escape(json.dumps(c))})">'
+            f'{html.escape(c)} × {summary["recurring_counts"][c]}</button>'
+            for c in summary["recurring_categories"]
+        )
+        lines.append(
+            f'<div class="week-recurring">Keeps coming back (3+ times this week): {chips}'
+            f'<div class="week-hint">Worth a root-cause fix or a threshold review.</div></div>'
+        )
+    elif summary["total"]:
+        lines.append('<div class="week-hint">No category repeated 3+ times this week.</div>')
+    return "".join(lines)
+
+
+def render_html(records: list[dict[str, Any]], now: datetime | None = None) -> str:
     counts = Counter(r.get("severity", "unknown").upper() for r in records)
     total = len(records)
     remediated = sum(1 for r in records if r.get("auto_remediated"))
@@ -382,8 +456,16 @@ def render_html(records: list[dict[str, Any]]) -> str:
   }}
   h1 {{ font-size: 22px; margin: 0 0 4px; }}
   .subtitle {{ color: #8b949e; font-size: 13px; margin-bottom: 28px; }}
-  .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 28px; }}
-  .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }}
+  /* flexbox (with -webkit- fallbacks) rather than grid, so the cards sit
+     side by side in every engine, including older WebKit-based renderers. */
+  .cards {{
+    display: -webkit-box; display: -webkit-flex; display: flex;
+    -webkit-flex-wrap: wrap; flex-wrap: wrap; margin: 0 -7px 21px;
+  }}
+  .card {{
+    -webkit-box-flex: 1; -webkit-flex: 1 1 160px; flex: 1 1 160px; min-width: 160px;
+    margin: 0 7px 7px; background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px;
+  }}
   .card .value {{ font-size: 28px; font-weight: 700; }}
   .card .label {{ font-size: 12px; color: #8b949e; margin-top: 4px; }}
   .panel {{ background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 20px; margin-bottom: 24px; }}
@@ -406,6 +488,15 @@ def render_html(records: list[dict[str, Any]]) -> str:
     padding: 9px 14px; font-size: 13px; cursor: pointer; white-space: nowrap;
   }}
   .download-btn:hover {{ background: #30363d; border-color: #58a6ff; }}
+  .week-headline {{ font-size: 15px; color: #c9d1d9; }}
+  .week-total {{ font-size: 24px; font-weight: 700; color: #e6edf3; margin-right: 4px; }}
+  .week-recurring {{ margin-top: 12px; font-size: 13px; color: #c9d1d9; }}
+  .week-hint {{ margin-top: 6px; font-size: 12px; color: #8b949e; }}
+  .chip {{
+    background: rgba(242, 153, 74, 0.12); color: #f2994a; border: 1px solid rgba(242, 153, 74, 0.4);
+    border-radius: 999px; padding: 2px 10px; margin-left: 6px; font-size: 12px; cursor: pointer;
+  }}
+  .chip:hover {{ border-color: #f2994a; }}
   .flap-badge {{
     display: inline-block; margin-left: 6px; font-size: 11px; color: #f2994a;
     background: rgba(242, 153, 74, 0.12); border: 1px solid rgba(242, 153, 74, 0.4);
@@ -422,6 +513,11 @@ def render_html(records: list[dict[str, Any]]) -> str:
     <div class="card"><div class="value" style="color:{SEVERITY_COLOR['P0']}">{critical}</div><div class="label">P0 + P1 (Critical)</div></div>
     <div class="card"><div class="value">{remediated}</div><div class="label">Auto-Remediated</div></div>
     <div class="card"><div class="value">{total - remediated}</div><div class="label">Manual / Reported Only</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>This Week</h2>
+    {week_panel(week_summary(records, now=now))}
   </div>
 
   <div class="panel">

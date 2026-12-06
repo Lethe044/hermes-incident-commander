@@ -3,7 +3,65 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.10.0] - Unreleased
+## [2.11.0] - Unreleased
+
+### Added
+- **HTTP, TCP and process checks** (`monitor/checks.py`, stdlib only) -
+  `http_checks` (`url`, `name?`, `expect_status?` int or list - default any
+  2xx/3xx, `contains?` substring in the first 1 MiB, `timeout_seconds?`
+  default 5 / max 60, `follow_redirects?`), `tcp_checks` (`host`, `port`,
+  `name?`, `timeout_seconds?`) and `watched_processes` (matched by process
+  name or argv[0] basename). Checks run in parallel (bounded) on every
+  poll. A failed check is an `endpoint` breach (category `network`), a
+  missing process a `process` breach (category `service`); both flow
+  through consecutive-breach counting, Claude triage (the prompt lists the
+  failed checks/processes), the rule-based fallback (P1), routing, quiet
+  hours, P0 reminders and the history/report. A broken check can never
+  stop CPU/memory/disk monitoring. `--validate-config` checks URLs,
+  status codes, ports, timeouts, unique names and unknown keys.
+- **Check metrics** - `hermes_watchdog_check_up{name,type}`,
+  `hermes_watchdog_check_latency_seconds{name,type}` (label values
+  escaped per the exposition format) and
+  `hermes_watchdog_missing_processes_count`.
+- **Incident-storm protection** - `max_notifications_per_hour` (0 = off)
+  with `rate_limit_exempt_severities` (default `[P0]`): a rolling-hour cap
+  on notifications, persisted in `notification_rate.json` so it works for
+  `--once`/cron too. The next notification that goes out says how many
+  were held back and since when. Applies to P0 reminders as well; fails
+  open on any bookkeeping error.
+- **`hermes_watchdog_notifications_suppressed_total{reason}`** - every
+  held-back notification counted by `flapping`, `quiet_hours`, `routing`
+  or `rate_limit`.
+- **Kubernetes DaemonSet** - `deploy/kubernetes/hermes-watchdog.yaml`
+  (Namespace enforcing the `restricted` Pod Security Standard,
+  ServiceAccount without a token, ConfigMap with the watchdog config,
+  DaemonSet with readiness/liveness probes and Prometheus scrape
+  annotations) plus `deploy/kubernetes/README.md`. A new CI job validates
+  it in strict mode against Kubernetes 1.27 and 1.30 schemas.
+- **"This Week" panel in the offline dashboard** - incidents in the last 7
+  days vs the 7 before, and clickable chips for categories that came back
+  3+ times (they filter the incidents table, like the category chart).
+- **Grafana panels** for endpoint check up/down and latency, suppressed
+  notifications by reason, and missing processes.
+
+### Fixed
+- Dashboard: the tallest bar's count label in "Incidents by Severity" was
+  clipped by the top of the SVG.
+- Dashboard: the summary cards used CSS grid and stacked vertically in
+  renderers without grid support; they now use flexbox (with `-webkit-`
+  fallbacks). The README screenshot was regenerated.
+
+### Tests
+- 39 new tests: `TestEndpointChecks` (20, HTTP checks against a real
+  local server), `TestNotificationRateLimit` (8), `TestDashboardWeekPanel`
+  (6, including a Node.js test that clicks a recurring-category chip) and
+  `TestKubernetesManifest` (5). 372 tests total. Also verified by
+  hand: every check type against real endpoints, closed ports, DNS
+  failures and real processes; `/metrics` output parsed by the official
+  `prometheus_client` parser; and the manifest validated with
+  `kubernetes-validate --strict` against Kubernetes 1.27, 1.30 and 1.37.
+
+## [2.10.0] - Released
 
 ### Added
 - **Notification routing** - `notification_routing` in the watchdog

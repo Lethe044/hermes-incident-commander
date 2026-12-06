@@ -1,0 +1,181 @@
+# Hermes Incident Commander - watchdog as a Kubernetes DaemonSet
+#
+# One observe-only watchdog per node: node-wide CPU/memory (from /proc),
+# the node's container filesystem usage, and any HTTP/TCP checks you list in
+# the ConfigMap below (in-cluster Services work: http://my-svc.my-ns:8080/healthz).
+#
+#   kubectl apply -f deploy/kubernetes/hermes-watchdog.yaml
+#   kubectl -n hermes-incident-commander create secret generic hermes-watchdog-env \
+#     --from-env-file=.env          # ANTHROPIC_API_KEY, webhooks, HERMES_HEARTBEAT_URL ...
+#
+# Security: the namespace enforces the "restricted" Pod Security Standard and
+# the pod complies with it - non-root (uid 10001), read-only root filesystem,
+# no privilege escalation, all capabilities dropped, RuntimeDefault seccomp,
+# no service account token, no hostPath, no host namespaces. It never gets
+# Kubernetes API access and cannot restart anything; auto-remediation is off.
+# See deploy/kubernetes/README.md and SAFETY.md.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hermes-incident-commander
+  labels:
+    app.kubernetes.io/name: hermes-incident-commander
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hermes-watchdog
+  namespace: hermes-incident-commander
+  labels:
+    app.kubernetes.io/name: hermes-incident-commander
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hermes-watchdog-config
+  namespace: hermes-incident-commander
+  labels:
+    app.kubernetes.io/name: hermes-incident-commander
+data:
+  watchdog.yaml: |
+    # Validate locally first: hermes-ic watch --config watchdog.yaml --validate-config
+    cpu_threshold: 90
+    mem_threshold: 90
+    disk_threshold: 90
+    poll_interval_seconds: 60
+    consecutive_breaches_required: 3
+    cooldown_minutes: 15
+    # systemd isn't reachable from a pod - leave these empty here.
+    watched_services: []
+    remediation_allowlist:
+      restart_services: []
+      clean_log_dirs: []
+    auto_remediate: false
+    http_checks: []
+    #  - name: api
+    #    url: http://api.default.svc.cluster.local:8080/healthz
+    tcp_checks: []
+    #  - name: postgres
+    #    host: postgres.default.svc.cluster.local
+    #    port: 5432
+    p0_renotify_minutes: 30
+    max_notifications_per_hour: 30
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: hermes-watchdog
+  namespace: hermes-incident-commander
+  labels:
+    app.kubernetes.io/name: hermes-incident-commander
+    app.kubernetes.io/component: watchdog
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hermes-incident-commander
+      app.kubernetes.io/component: watchdog
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hermes-incident-commander
+        app.kubernetes.io/component: watchdog
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9877"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: hermes-watchdog
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      tolerations:
+        - operator: Exists   # also run on control-plane / tainted nodes
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: watchdog
+          image: ghcr.io/lethe044/hermes-incident-commander:2.11.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config
+            - /config/watchdog.yaml
+            - --metrics-host
+            - 0.0.0.0
+            - --metrics-port
+            - "9877"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          envFrom:
+            - secretRef:
+                name: hermes-watchdog-env
+                optional: true
+          ports:
+            - name: metrics
+              containerPort: 9877
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          livenessProbe:
+            # Same check as the image's HEALTHCHECK: fails if the poll loop
+            # hasn't completed a check in 10 minutes.
+            exec:
+              command:
+                - python
+                - -c
+                - "import time,urllib.request as u; t=u.urlopen('http://127.0.0.1:9877/metrics',timeout=4).read().decode(); v=[float(l.split()[1]) for l in t.splitlines() if l.startswith('hermes_watchdog_last_check_timestamp_seconds ')]; raise SystemExit(0 if v and time.time()-v[0] < 600 else 1)"
+            initialDelaySeconds: 120
+            periodSeconds: 60
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: data
+              mountPath: /home/hermes/.hermes
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: hermes-watchdog-config
+        # Incident reports and the SQLite index. emptyDir keeps the pod
+        # "restricted"-compliant; reports survive container restarts but not
+        # pod rescheduling. Ship them elsewhere via webhooks/the digest, or
+        # see README.md here for a hostPath alternative.
+        - name: data
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

@@ -80,6 +80,30 @@ The 2.10.0 additions are likewise read-only or outbound-notification-only:
 - **`hermes-ic`** is a thin dispatcher to the existing modules' own
   command-line handling; it adds no capability of its own.
 
+And in 2.11.0:
+
+- **HTTP/TCP/process checks** are read-only probes of targets *you*
+  configure. An HTTP check only sends a `GET` (no body, a `User-Agent`
+  naming the tool), reads at most 1 MiB of the response and only to look
+  for your `contains` string, and verifies TLS certificates as usual; a
+  TCP check opens and immediately closes a connection; process checks only
+  list running processes. A failing check is triaged like any other breach
+  - it never triggers a restart of anything that isn't already on your
+  `restart_services` allow-list. Note that check URLs (and the response
+  detail, e.g. `HTTP 503`) appear in reports and notifications, so don't
+  put credentials in them.
+- **`max_notifications_per_hour`** can only hold notifications back, never
+  incidents: detection, reports, the index and P0 tracking are unaffected,
+  P0s are exempt by default, and it fails open - if its state can't be
+  read or written, the notification goes out.
+- **The Kubernetes DaemonSet** (`deploy/kubernetes/`) runs in a namespace
+  that enforces the `restricted` Pod Security Standard and complies with
+  it: non-root, read-only root filesystem, no privilege escalation, all
+  capabilities dropped, `RuntimeDefault` seccomp, no service-account token
+  (no Kubernetes API access at all), no `hostPath`, no host namespaces.
+  `/metrics` is reachable on the pod network - restrict it with a
+  `NetworkPolicy` if your cluster isn't otherwise segmented.
+
 ### What could still go wrong
 
 - A misconfigured allow-list (e.g. listing a critical service under

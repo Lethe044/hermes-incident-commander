@@ -948,6 +948,7 @@ class TestRunOnceAndPagerDutyResolve:
         monkeypatch.setattr(wd, "OPEN_INCIDENTS_FILE", tmp_path / "open_pagerduty_incidents.json")
         monkeypatch.setattr(wd, "PENDING_QUIET_FILE", tmp_path / "pending_quiet_notifications.json")
         monkeypatch.setattr(wd, "ESCALATION_FILE", tmp_path / "p0_escalations.json")
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
         # write_incident() also calls into monitor.flapping (always) and
         # monitor.incident_db (to keep the search index in sync) - these
         # are separate modules with their own home-directory-derived
@@ -2436,6 +2437,7 @@ def _isolate_watchdog_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(wd, "OPEN_INCIDENTS_FILE", tmp_path / "open_pagerduty_incidents.json")
     monkeypatch.setattr(wd, "PENDING_QUIET_FILE", tmp_path / "pending_quiet_notifications.json")
     monkeypatch.setattr(wd, "ESCALATION_FILE", tmp_path / "p0_escalations.json")
+    monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
     monkeypatch.setattr(flapping_mod, "FREQUENCY_FILE", tmp_path / "incident_frequency.json")
     monkeypatch.setattr(idb, "INCIDENT_DIR", tmp_path)
     monkeypatch.setattr(idb, "HISTORY_LOG", tmp_path / "history.jsonl")
@@ -2952,7 +2954,9 @@ class TestPrometheusNewMetrics:
         import re as _re
 
         from monitor import prometheus_exporter as pe
-        self._populate(pe)
+        metrics = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=1, failed_services=[],
+                          check_results=[{"name": "web", "type": "http", "ok": True, "latency_seconds": 0.1}])
+        pe.update_latest_metrics(metrics, metrics.breaches(WatchdogConfig()))
         exported = set(_re.findall(r"^(hermes_watchdog_\w+)", pe.render_prometheus_text(), _re.MULTILINE))
         dashboard = json.loads(
             (Path(__file__).parent.parent / "docs" / "assets" / "grafana-dashboard.json").read_text()
@@ -2965,7 +2969,9 @@ class TestPrometheusNewMetrics:
         assert referenced <= exported, f"not exported: {sorted(referenced - exported)}"
         for name in ("hermes_watchdog_flapping", "hermes_watchdog_in_quiet_hours",
                      "hermes_watchdog_incidents_total", "hermes_watchdog_p0_escalations_open",
-                     "hermes_watchdog_last_check_timestamp_seconds"):
+                     "hermes_watchdog_last_check_timestamp_seconds", "hermes_watchdog_check_up",
+                     "hermes_watchdog_check_latency_seconds", "hermes_watchdog_notifications_suppressed_total",
+                     "hermes_watchdog_missing_processes_count"):
             assert name in referenced, f"{name} has no Grafana panel"
 
 
@@ -3745,3 +3751,551 @@ class TestUmbrellaCLI:
     def test_entry_point_declared(self):
         text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
         assert 'hermes-ic = "monitor.cli:entry_point"' in text
+
+
+# ---------------------------------------------------------------------------
+# 2.11.0: HTTP / TCP / process checks
+# ---------------------------------------------------------------------------
+
+class _CheckServer:
+    """A real local HTTP server for check tests (127.0.0.1, ephemeral port)."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/ok":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"status: healthy")
+                elif self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/ok")
+                    self.end_headers()
+                elif self.path == "/ua":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(self.headers.get("User-Agent", "").encode())
+                else:
+                    self.send_response(503)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _closed_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class TestEndpointChecks:
+
+    def test_http_ok_and_contains(self, monkeypatch):
+        from monitor import checks
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        with _CheckServer() as srv:
+            ok = checks.run_http_check({"name": "web", "url": srv.base + "/ok", "contains": "healthy"})
+            missing = checks.run_http_check({"url": srv.base + "/ok", "contains": "degraded"})
+        assert ok["ok"] is True and ok["detail"] == "HTTP 200" and ok["latency_seconds"] >= 0
+        assert missing["ok"] is False and "does not contain" in missing["detail"]
+        assert missing["name"] == srv.base + "/ok"  # name defaults to the URL
+
+    def test_http_status_expectations(self, monkeypatch):
+        from monitor import checks
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        with _CheckServer() as srv:
+            down = checks.run_http_check({"url": srv.base + "/down"})
+            expected = checks.run_http_check({"url": srv.base + "/down", "expect_status": 503})
+            listed = checks.run_http_check({"url": srv.base + "/down", "expect_status": [500, 503]})
+        assert down["ok"] is False and down["detail"] == "HTTP 503 (expected 2xx/3xx)"
+        assert expected["ok"] is True
+        assert listed["ok"] is True
+
+    def test_http_redirects(self, monkeypatch):
+        from monitor import checks
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        with _CheckServer() as srv:
+            followed = checks.run_http_check({"url": srv.base + "/redir"})
+            raw = checks.run_http_check({"url": srv.base + "/redir", "follow_redirects": False})
+            raw_expected = checks.run_http_check(
+                {"url": srv.base + "/redir", "follow_redirects": False, "expect_status": 302}
+            )
+        assert followed["ok"] is True and followed["detail"] == "HTTP 200"
+        assert raw["ok"] is True and raw["detail"] == "HTTP 302"  # 3xx is fine by default
+        assert raw_expected["ok"] is True
+
+    def test_http_sends_identifying_user_agent(self, monkeypatch):
+        from monitor import __version__, checks
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        with _CheckServer() as srv:
+            r = checks.run_http_check({"url": srv.base + "/ua", "contains": f"hermes-incident-commander/{__version__}"})
+        assert r["ok"] is True
+
+    def test_http_connection_refused_and_bad_url(self, monkeypatch):
+        from monitor import checks
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        refused = checks.run_http_check({"url": f"http://127.0.0.1:{_closed_port()}/", "timeout_seconds": 2})
+        assert refused["ok"] is False and refused["detail"].startswith("request failed")
+        bad = checks.run_http_check({"url": "ftp://example.com"})
+        assert bad["ok"] is False and "invalid url" in bad["detail"]
+
+    def test_tcp_open_closed_invalid(self):
+        from monitor import checks
+        with _CheckServer() as srv:
+            up = checks.run_tcp_check({"name": "db", "host": "127.0.0.1", "port": srv.port})
+        down = checks.run_tcp_check({"host": "127.0.0.1", "port": _closed_port(), "timeout_seconds": 2})
+        assert up["ok"] is True and up["name"] == "db"
+        assert down["ok"] is False and down["name"].startswith("127.0.0.1:")
+        assert checks.run_tcp_check({"host": "127.0.0.1", "port": 70000})["detail"] == "invalid host/port"
+        assert checks.run_tcp_check({"host": "127.0.0.1", "port": True})["ok"] is False
+
+    def test_run_checks_keeps_order_and_skips_junk(self, monkeypatch):
+        from monitor import checks
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        with _CheckServer() as srv:
+            results = checks.run_checks(
+                [{"name": "a", "url": srv.base + "/ok"}, "junk", {"name": "b", "url": srv.base + "/down"}],
+                [{"name": "c", "host": "127.0.0.1", "port": srv.port}],
+            )
+        assert [(r["name"], r["type"], r["ok"]) for r in results] == [
+            ("a", "http", True), ("b", "http", False), ("c", "tcp", True),
+        ]
+        assert checks.run_checks([], []) == []
+        assert checks.run_checks("nope", None) == []
+
+    def test_timeout_is_sanitized(self):
+        from monitor import checks
+        assert checks._timeout({}) == checks.DEFAULT_TIMEOUT_SECONDS
+        assert checks._timeout({"timeout_seconds": -1}) == checks.DEFAULT_TIMEOUT_SECONDS
+        assert checks._timeout({"timeout_seconds": True}) == checks.DEFAULT_TIMEOUT_SECONDS
+        assert checks._timeout({"timeout_seconds": 999}) == checks.MAX_CHECK_TIMEOUT_SECONDS
+        assert checks._timeout({"timeout_seconds": 2.5}) == 2.5
+
+    def test_missing_processes_by_name_and_argv0(self):
+        from types import SimpleNamespace
+
+        from monitor import checks
+        procs = [
+            SimpleNamespace(info={"name": "postgres", "cmdline": ["/usr/lib/postgresql/16/bin/postgres"]}),
+            SimpleNamespace(info={"name": "python3", "cmdline": ["/srv/venv/bin/gunicorn", "app:app"]}),
+            SimpleNamespace(info={"name": None, "cmdline": None}),  # access denied
+        ]
+        missing = checks.find_missing_processes(
+            ["postgres", "gunicorn", "redis-server"], process_iter=lambda attrs: procs,
+        )
+        assert missing == ["redis-server"]
+        assert checks.find_missing_processes([]) == []
+
+    def test_missing_processes_real_psutil(self):
+        from monitor import checks
+        assert checks.find_missing_processes(["hermes-no-such-process-xyz"]) == ["hermes-no-such-process-xyz"]
+
+    def test_breaches_include_endpoint_and_process(self):
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=1, failed_services=[],
+                    failed_checks=["web (HTTP 503)"], missing_processes=[])
+        b = m.breaches(WatchdogConfig())
+        assert b["endpoint"] is True and b["process"] is False
+        plain = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=1, failed_services=[])
+        assert not any(plain.breaches(WatchdogConfig()).values())
+
+    def test_collect_metrics_runs_checks(self, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd.endpoint_checks, "run_checks", lambda h, t: [
+            {"name": "web", "type": "http", "ok": False, "latency_seconds": 0.1, "detail": "HTTP 503 (expected 2xx/3xx)"},
+            {"name": "db", "type": "tcp", "ok": True, "latency_seconds": 0.01, "detail": "connected"},
+        ])
+        monkeypatch.setattr(wd.endpoint_checks, "find_missing_processes", lambda names: ["redis-server"])
+        with patch.object(wd.psutil, "cpu_percent", return_value=1.0):
+            m = wd.collect_metrics(WatchdogConfig())
+        assert m.failed_checks == ["web (HTTP 503 (expected 2xx/3xx))"]
+        assert m.missing_processes == ["redis-server"]
+        assert len(m.check_results) == 2
+
+    def test_collect_metrics_survives_broken_checks(self, monkeypatch, capsys):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd.endpoint_checks, "run_checks", MagicMock(side_effect=RuntimeError("boom")))
+        monkeypatch.setattr(wd.endpoint_checks, "find_missing_processes", MagicMock(side_effect=RuntimeError("bang")))
+        with patch.object(wd.psutil, "cpu_percent", return_value=1.0):
+            m = wd.collect_metrics(WatchdogConfig())
+        assert m.failed_checks == [] and m.missing_processes == []
+        out = capsys.readouterr().out
+        assert "endpoint checks failed to run" in out and "process checks failed to run" in out
+
+    def test_triage_prompt_mentions_failed_checks(self, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        fake_client = MagicMock()
+        fake_client.messages.create.return_value.content = [
+            MagicMock(type="text", text=json.dumps(_P1_DIAGNOSIS))
+        ]
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=1, failed_services=[],
+                    failed_checks=["web (HTTP 503)"], missing_processes=["redis-server"])
+        with patch.object(wd, "ANTHROPIC_AVAILABLE", True), \
+             patch.object(wd, "anthropic", MagicMock(Anthropic=MagicMock(return_value=fake_client)), create=True):
+            wd.triage_with_claude(m, m.breaches(WatchdogConfig()), WatchdogConfig())
+        prompt = fake_client.messages.create.call_args.kwargs["messages"][0]["content"]
+        assert "web (HTTP 503)" in prompt and "redis-server" in prompt
+
+    def test_fallback_for_endpoint_and_process(self):
+        from monitor.watchdog import fallback_diagnosis
+        m = Metrics(timestamp="t", cpu_percent=99, mem_percent=1, disk_percent=1, failed_services=[],
+                    failed_checks=["web (HTTP 503)"])
+        d = fallback_diagnosis(m, {"cpu": True, "endpoint": True}, "no key")
+        assert (d["severity"], d["category"]) == ("P1", "network")
+        assert "web (HTTP 503)" in d["report_markdown"]
+        d2 = fallback_diagnosis(m, {"process": True, "endpoint": True}, "no key")
+        assert d2["category"] == "service"
+
+    def test_watch_forever_handles_new_breach_keys(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        m = Metrics(timestamp="2026-01-01T10:00:00+00:00", cpu_percent=1, mem_percent=1, disk_percent=1,
+                    failed_services=[], missing_processes=["redis-server"])
+        with patch.object(wd, "collect_metrics", return_value=m), \
+             patch.object(wd, "triage_with_claude", return_value=dict(_P1_DIAGNOSIS, category="service")), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(wd.time, "sleep"):
+            wd.watch_forever(WatchdogConfig(consecutive_breaches_required=1), Notifier(), max_iterations=1)
+        record = json.loads((tmp_path / "history.jsonl").read_text().splitlines()[0])
+        assert record["missing_processes"] == ["redis-server"]
+        assert json.loads(wd.OPEN_INCIDENTS_FILE.read_text()) == {"process": "hermes-ic-process"}
+
+    def test_prometheus_check_gauges_and_label_escaping(self):
+        from monitor import prometheus_exporter as pe
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=1, failed_services=[],
+                    missing_processes=["pg"], check_results=[
+                        {"name": 'we"ird\\name\nx', "type": "http", "ok": False, "latency_seconds": 0.25},
+                        {"name": "db", "type": "tcp", "ok": True, "latency_seconds": None},
+                    ])
+        pe.update_latest_metrics(m, m.breaches(WatchdogConfig()))
+        text = pe.render_prometheus_text()
+        assert 'hermes_watchdog_check_up{name="we\\"ird\\\\name\\nx",type="http"} 0' in text
+        assert 'hermes_watchdog_check_up{name="db",type="tcp"} 1' in text
+        assert 'hermes_watchdog_check_latency_seconds{name="we\\"ird\\\\name\\nx",type="http"} 0.25' in text
+        assert 'check_latency_seconds{name="db"' not in text
+        assert "hermes_watchdog_missing_processes_count 1" in text
+        assert 'hermes_watchdog_breach{metric="endpoint"} 0' in text
+        assert 'hermes_watchdog_breach{metric="process"} 1' in text
+
+    def _validate(self, tmp_path, text):
+        p = tmp_path / "cfg.yaml"
+        p.write_text(text)
+        return validate_config(str(p))
+
+    def test_validate_checks_ok(self, tmp_path):
+        errors, warnings = self._validate(tmp_path, (
+            "http_checks:\n"
+            "  - name: site\n    url: https://example.com/health\n    expect_status: [200, 204]\n"
+            "    contains: ok\n    timeout_seconds: 3\n    follow_redirects: false\n"
+            "tcp_checks:\n  - name: db\n    host: 127.0.0.1\n    port: 5432\n"
+            "watched_processes: [postgres]\n"
+        ))
+        assert errors == []
+        assert not any("check" in w for w in warnings)
+
+    def test_validate_checks_errors(self, tmp_path):
+        errors, warnings = self._validate(tmp_path, (
+            "http_checks:\n"
+            "  - url: example.com\n"
+            "  - url: https://a\n    expect_status: 42\n    contains: 5\n    follow_redirects: maybe\n"
+            "  - name: dup\n    url: https://b\n    timeout_seconds: 0\n"
+            "  - name: dup\n    url: https://c\n    method: POST\n"
+            "tcp_checks:\n  - host: ''\n    port: 99999\n  - just-a-string\n"
+            "watched_processes: [postgres, '']\n"
+        ))
+        joined = "\n".join(errors)
+        for needle in ("http_checks[0].url", "http_checks[1].expect_status", "http_checks[1].contains",
+                       "http_checks[1].follow_redirects", "http_checks[2].timeout_seconds",
+                       "same name", "tcp_checks[0].host", "tcp_checks[0].port", "tcp_checks[1]",
+                       "watched_processes"):
+            assert needle in joined, needle
+        assert any("unknown key 'method'" in w for w in warnings)
+
+    def test_validate_checks_wrong_types(self, tmp_path):
+        errors, _ = self._validate(tmp_path, "http_checks: {}\ntcp_checks: 5\nwatched_processes: nginx\n")
+        joined = "\n".join(errors)
+        assert "'http_checks' must be a list" in joined
+        assert "'tcp_checks' must be a list" in joined
+        assert "'watched_processes' must be a list" in joined
+
+
+# ---------------------------------------------------------------------------
+# 2.11.0: notification rate limiting
+# ---------------------------------------------------------------------------
+
+class TestNotificationRateLimit:
+
+    def _cfg(self, **kw):
+        return WatchdogConfig(**{"max_notifications_per_hour": 2, **kw})
+
+    def test_disabled_by_default(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
+        for i in range(10):
+            assert wd._rate_limit_allows(WatchdogConfig(), "P2", f"2026-01-01T10:0{i}:00+00:00") == (True, "")
+        assert not wd.NOTIFY_RATE_FILE.exists()
+
+    def test_limit_then_note_after_window(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
+        cfg = self._cfg()
+        assert wd._rate_limit_allows(cfg, "P2", "2026-01-01T10:00:00+00:00")[0] is True
+        assert wd._rate_limit_allows(cfg, "P2", "2026-01-01T10:10:00+00:00")[0] is True
+        assert wd._rate_limit_allows(cfg, "P2", "2026-01-01T10:20:00+00:00")[0] is False
+        assert wd._rate_limit_allows(cfg, "P1", "2026-01-01T10:30:00+00:00")[0] is False
+        allowed, note = wd._rate_limit_allows(cfg, "P2", "2026-01-01T11:05:00+00:00")
+        assert allowed is True
+        assert "2 other notification(s) were held back" in note
+        assert "2026-01-01T10:20:00+00:00" in note
+        # 11:06 is still within an hour of the 10:10 send, so the budget (2) is full again
+        assert wd._rate_limit_allows(cfg, "P2", "2026-01-01T11:06:00+00:00")[0] is False
+        # by 11:15 the 10:10 send has aged out; the note now only covers the one 11:06 held back
+        allowed, note = wd._rate_limit_allows(cfg, "P2", "2026-01-01T11:15:00+00:00")
+        assert allowed is True and "1 other notification(s)" in note
+        assert wd._rate_limit_allows(cfg, "P0", "2026-01-01T11:16:00+00:00") == (True, "")
+
+    def test_exempt_severity_always_allowed_and_counted(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
+        cfg = self._cfg()
+        for minute in ("00", "01", "02"):
+            assert wd._rate_limit_allows(cfg, "P0", f"2026-01-01T10:{minute}:00+00:00")[0] is True
+        # P0s used up the budget for everyone else
+        assert wd._rate_limit_allows(cfg, "P2", "2026-01-01T10:03:00+00:00")[0] is False
+        no_exempt = self._cfg(rate_limit_exempt_severities=[])
+        assert wd._rate_limit_allows(no_exempt, "P0", "2026-01-01T10:04:00+00:00")[0] is False
+
+    def test_fails_open(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
+        assert wd._rate_limit_allows(self._cfg(), "P2", "not-a-time") == (True, "")
+        wd.NOTIFY_RATE_FILE.write_text("{corrupt")
+        assert wd._rate_limit_allows(self._cfg(), "P2", "2026-01-01T10:00:00+00:00")[0] is True
+        with patch.object(wd, "_save_rate_state", side_effect=OSError("read-only")):
+            assert wd._rate_limit_allows(self._cfg(), "P2", "2026-01-01T10:01:00+00:00") == (True, "")
+
+    def test_run_once_suppresses_and_counts(self, tmp_path, monkeypatch):
+        from monitor import prometheus_exporter as pe
+        pe.reset_counters()
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        cfg = WatchdogConfig(max_notifications_per_hour=1)
+        with patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            for ts in ("2026-01-01T10:00:00+00:00", "2026-01-01T10:05:00+00:00", "2026-01-01T11:10:00+00:00"):
+                with patch.object(wd, "collect_metrics", return_value=_metrics_at(ts)):
+                    report = wd.run_once(cfg, notifier, quiet=True)
+                    assert report.exists()
+        assert mock_send.call_count == 2
+        assert "1 other notification(s) were held back" in mock_send.call_args_list[1].kwargs["detail"]
+        assert 'hermes_watchdog_notifications_suppressed_total{reason="rate_limit"} 1' in pe.render_prometheus_text()
+        pe.reset_counters()
+
+    def test_suppression_reasons_are_counted(self, tmp_path, monkeypatch):
+        from monitor import prometheus_exporter as pe
+        pe.reset_counters()
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        cases = [
+            (WatchdogConfig(quiet_hours=[{"start": "09:00", "end": "11:00"}]), _NOT_FLAPPING),
+            (WatchdogConfig(), _STILL_FLAPPING),
+            (WatchdogConfig(notification_routing=[{"channels": []}]), _NOT_FLAPPING),
+        ]
+        for cfg, flap in cases:
+            with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+                 patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+                 patch("monitor.flapping.record_and_check", return_value=flap), \
+                 patch.object(notifier, "send_alert"):
+                wd.run_once(cfg, notifier, quiet=True)
+        text = pe.render_prometheus_text()
+        for reason in ("quiet_hours", "flapping", "routing"):
+            assert f'hermes_watchdog_notifications_suppressed_total{{reason="{reason}"}} 1' in text, reason
+        pe.reset_counters()
+
+    def test_p0_reminders_respect_the_limit_when_not_exempt(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
+        wd._save_escalations({"hermes-ic-cpu": {
+            "keys": ["cpu"], "category": "cpu", "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00", "reminders": 0, "report": "r.md",
+        }})
+        wd._save_rate_state({"sent": ["2026-01-01T10:15:00+00:00"], "suppressed": 0, "suppressed_since": None})
+        cfg = WatchdogConfig(p0_renotify_minutes=15, max_notifications_per_hour=1, rate_limit_exempt_severities=[])
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            sent = wd.check_p0_escalations(_metrics_at("2026-01-01T10:20:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True)
+        assert sent == []
+        mock_send.assert_not_called()
+        assert json.loads(wd.ESCALATION_FILE.read_text())["hermes-ic-cpu"]["reminders"] == 0
+
+    def test_validate_rate_limit(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("max_notifications_per_hour: -1\nrate_limit_exempt_severities: [P7]\n")
+        errors, _ = validate_config(str(p))
+        assert any("max_notifications_per_hour" in e for e in errors)
+        assert any("rate_limit_exempt_severities" in e for e in errors)
+        p.write_text("max_notifications_per_hour: 20\nrate_limit_exempt_severities: [P0, P1]\n")
+        assert validate_config(str(p))[0] == []
+
+
+# ---------------------------------------------------------------------------
+# 2.11.0: dashboard "This Week" panel
+# ---------------------------------------------------------------------------
+
+class TestDashboardWeekPanel:
+
+    NOW = datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc)
+
+    def _recs(self):
+        def r(days, cat):
+            return {"timestamp": (self.NOW - timedelta(days=days)).isoformat(), "severity": "P2",
+                    "category": cat, "root_cause": "x", "report_file": f"{days}-{cat}.md"}
+        return [r(0.5, "disk"), r(1, "disk"), r(2, "disk"), r(3, "cpu"),
+                r(8, "cpu"), r(30, "cpu"),
+                {"timestamp": "garbage", "category": "disk"},
+                {"timestamp": "2026-03-08", "category": "network"}]  # naive date-only, inside window
+
+    def test_week_summary(self):
+        from monitor.dashboard import week_summary
+        s = week_summary(self._recs(), now=self.NOW)
+        assert (s["total"], s["previous_total"], s["change"]) == (5, 1, 4)
+        assert s["recurring_categories"] == ["disk"]
+
+    def test_panel_trend_wording(self):
+        from monitor.dashboard import week_panel, week_summary
+        assert "▲ 4 more" in week_panel(week_summary(self._recs(), now=self.NOW))
+        fewer = week_summary(self._recs(), now=self.NOW + timedelta(days=7))
+        assert "▼" in week_panel(fewer) and "fewer" in week_panel(fewer)
+        empty = week_panel(week_summary([], now=self.NOW))
+        assert "no change" in empty and "Keeps coming back" not in empty
+
+    def test_recurring_chip_is_escaped_and_clickable(self):
+        from monitor.dashboard import week_panel
+        evil = '"><script>alert(1)</script>'
+        panel = week_panel({"days": 7, "total": 3, "previous_total": 0, "change": 3,
+                            "recurring_categories": [evil], "recurring_counts": {evil: 3}})
+        assert "<script>" not in panel
+        # JSON-escaped for the JS string, then HTML-escaped for the attribute
+        assert 'onclick="filterByCategory(&quot;\\&quot;&gt;&lt;script&gt;' in panel
+
+    def test_render_html_includes_week_panel(self):
+        from monitor.dashboard import render_html
+        out = render_html(self._recs(), now=self.NOW)
+        assert "<h2>This Week</h2>" in out
+        assert "5</span> incident(s) in the last 7 days" in out
+        assert out.index("This Week") < out.index("Incidents by Severity")
+
+    def test_chip_click_filters_table_in_node(self, tmp_path):
+        """Runs the dashboard's real inline script under Node with a minimal
+        DOM stub, then simulates clicking the recurring-category chip."""
+        import re as _re
+        import shutil
+        import subprocess
+
+        from monitor.dashboard import render_html
+        if not shutil.which("node"):
+            return  # Node isn't required for the rest of the suite
+        out = render_html(self._recs(), now=self.NOW)
+        script = _re.search(r"<script>(.*?)</script>", out, _re.S).group(1)
+        chip_call = _re.search(r'class="chip" onclick="([^"]+)"', out).group(1)
+        import html as _html
+        chip_js = _html.unescape(chip_call)
+        rows = [r for r in self._recs()]
+        harness = """
+        function el(text){ return {textContent: text, style: {display: ''}}; }
+        var rows = %s.map(function(t){ return el(t); });
+        var input = {value: '', addEventListener: function(){}, scrollIntoView: function(){}};
+        var document = {
+          getElementById: function(id){ return id === 'incident-search' ? input : (id === 'download-csv-btn' ? null : {style: {}, textContent: ''}); },
+          querySelectorAll: function(){ return rows; }
+        };
+        var window = {};
+        %s
+        var filterByCategory = window.filterByCategory;
+        %s;
+        console.log(JSON.stringify(rows.map(function(r){ return r.style.display; })));
+        """ % (json.dumps([f"P2 {r.get('timestamp')} {r.get('category')}" for r in rows]), script, chip_js)
+        path = tmp_path / "h.js"
+        path.write_text(harness)
+        shown = json.loads(subprocess.run(["node", str(path)], capture_output=True, text=True, check=True).stdout)
+        visible = [rows[i]["category"] for i, d in enumerate(shown) if d == ""]
+        assert visible and set(visible) == {"disk"}
+
+    def test_cards_use_flexbox_and_bar_labels_fit(self):
+        import re as _re
+        from collections import Counter
+
+        from monitor.dashboard import bar_svg, render_html
+        assert "display: flex" in render_html([])
+        assert "grid-template-columns" not in render_html([])
+        svg = bar_svg(Counter({"P2": 9, "P1": 3}))
+        label_ys = [float(y) for y in _re.findall(r'y="([0-9.]+)" text-anchor="middle" font-size="13"', svg)]
+        assert min(label_ys) >= 14  # a 13px label at y < ~13 gets clipped by the SVG top
+
+
+# ---------------------------------------------------------------------------
+# 2.11.0: Kubernetes manifest
+# ---------------------------------------------------------------------------
+
+class TestKubernetesManifest:
+
+    PATH = Path(__file__).parent.parent / "deploy" / "kubernetes" / "hermes-watchdog.yaml"
+
+    def _docs(self):
+        import yaml
+        return {d["kind"]: d for d in yaml.safe_load_all(self.PATH.read_text()) if d}
+
+    def test_resources_present(self):
+        assert set(self._docs()) == {"Namespace", "ServiceAccount", "ConfigMap", "DaemonSet"}
+
+    def test_image_tag_matches_package_version(self):
+        from monitor import __version__
+        image = self._docs()["DaemonSet"]["spec"]["template"]["spec"]["containers"][0]["image"]
+        assert image == f"ghcr.io/lethe044/hermes-incident-commander:{__version__}"
+
+    def test_restricted_pod_security(self):
+        docs = self._docs()
+        assert docs["Namespace"]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] == "restricted"
+        pod = docs["DaemonSet"]["spec"]["template"]["spec"]
+        assert pod["automountServiceAccountToken"] is False
+        assert docs["ServiceAccount"]["automountServiceAccountToken"] is False
+        assert pod["securityContext"]["runAsNonRoot"] is True
+        assert pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+        for key in ("hostPID", "hostNetwork", "hostIPC"):
+            assert not pod.get(key)
+        assert all("hostPath" not in v for v in pod["volumes"])
+        sc = pod["containers"][0]["securityContext"]
+        assert sc["allowPrivilegeEscalation"] is False
+        assert sc["readOnlyRootFilesystem"] is True
+        assert sc["capabilities"]["drop"] == ["ALL"]
+        assert not sc.get("privileged")
+
+    def test_embedded_watchdog_config_validates(self, tmp_path):
+        p = tmp_path / "watchdog.yaml"
+        p.write_text(self._docs()["ConfigMap"]["data"]["watchdog.yaml"])
+        errors, warnings = validate_config(str(p))
+        assert errors == [] and warnings == []
+
+    def test_liveness_probe_matches_docker_healthcheck(self):
+        dockerfile = (Path(__file__).parent.parent / "Dockerfile").read_text()
+        probe = self._docs()["DaemonSet"]["spec"]["template"]["spec"]["containers"][0]["livenessProbe"]
+        command = probe["exec"]["command"][2]
+        assert command in dockerfile

@@ -32,7 +32,17 @@ _lock = threading.Lock()
 # rate()/increase() queries and Grafana panels show "No data" until then).
 _SEVERITIES = ("P0", "P1", "P2", "P3")
 _incident_counts: dict[str, int] = {sev: 0 for sev in _SEVERITIES}
+# Why a notification was held back - always exported (at 0) for the same
+# reason as the severities above.
+_SUPPRESSION_REASONS = ("flapping", "quiet_hours", "routing", "rate_limit")
+_suppressed_counts: dict[str, int] = {r: 0 for r in _SUPPRESSION_REASONS}
 _open_p0_escalations = 0
+
+
+def _label(value: Any) -> str:
+    """Escapes a Prometheus label value (backslash, double quote, newline),
+    per the text exposition format - check names come from user config."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 def _version() -> str:
@@ -72,6 +82,14 @@ def record_incident(severity: str) -> None:
         _incident_counts[key] = _incident_counts.get(key, 0) + 1
 
 
+def record_suppressed_notification(reason: str) -> None:
+    """Increments hermes_watchdog_notifications_suppressed_total{reason}.
+    Unknown reasons are counted under "other"."""
+    key = reason if reason in _SUPPRESSION_REASONS else "other"
+    with _lock:
+        _suppressed_counts[key] = _suppressed_counts.get(key, 0) + 1
+
+
 def set_open_p0_escalations(count: int) -> None:
     """Publishes how many P0 incidents are currently tracked for reminder
     notifications (see watchdog.check_p0_escalations)."""
@@ -86,6 +104,8 @@ def reset_counters() -> None:
     with _lock:
         _incident_counts.clear()
         _incident_counts.update({sev: 0 for sev in _SEVERITIES})
+        _suppressed_counts.clear()
+        _suppressed_counts.update({r: 0 for r in _SUPPRESSION_REASONS})
         _open_p0_escalations = 0
 
 
@@ -99,6 +119,7 @@ def render_prometheus_text() -> str:
         in_quiet_hours = _latest.get("in_quiet_hours", False)
         last_check = _latest.get("last_check")
         incident_counts = dict(_incident_counts)
+        suppressed_counts = dict(_suppressed_counts)
         open_p0 = _open_p0_escalations
 
     if metrics is None:
@@ -117,11 +138,35 @@ def render_prometheus_text() -> str:
         "# HELP hermes_watchdog_failed_services_count Number of watched systemd services currently failed",
         "# TYPE hermes_watchdog_failed_services_count gauge",
         f"hermes_watchdog_failed_services_count {len(metrics.failed_services)}",
+        "# HELP hermes_watchdog_missing_processes_count Number of watched processes currently not running",
+        "# TYPE hermes_watchdog_missing_processes_count gauge",
+        f"hermes_watchdog_missing_processes_count {len(getattr(metrics, 'missing_processes', []) or [])}",
         "# HELP hermes_watchdog_breach Whether a given metric is currently over its threshold (1) or not (0)",
         "# TYPE hermes_watchdog_breach gauge",
     ]
     for key in sorted(breaches):
         lines.append(f'hermes_watchdog_breach{{metric="{key}"}} {1 if breaches[key] else 0}')
+    check_results = getattr(metrics, "check_results", None) or []
+    if check_results:
+        lines.extend([
+            "# HELP hermes_watchdog_check_up Whether an HTTP/TCP check passed on the last poll (1) or not (0)",
+            "# TYPE hermes_watchdog_check_up gauge",
+        ])
+        for r in check_results:
+            lines.append(
+                f'hermes_watchdog_check_up{{name="{_label(r["name"])}",type="{_label(r["type"])}"}} '
+                f'{1 if r["ok"] else 0}'
+            )
+        lines.extend([
+            "# HELP hermes_watchdog_check_latency_seconds How long the last HTTP/TCP check took",
+            "# TYPE hermes_watchdog_check_latency_seconds gauge",
+        ])
+        for r in check_results:
+            if r.get("latency_seconds") is not None:
+                lines.append(
+                    f'hermes_watchdog_check_latency_seconds{{name="{_label(r["name"])}",'
+                    f'type="{_label(r["type"])}"}} {r["latency_seconds"]}'
+                )
     lines.extend([
         "# HELP hermes_watchdog_flapping Whether the current incident's category is flapping (1) or not (0)",
         "# TYPE hermes_watchdog_flapping gauge",
@@ -134,6 +179,12 @@ def render_prometheus_text() -> str:
     ])
     for sev in sorted(incident_counts):
         lines.append(f'hermes_watchdog_incidents_total{{severity="{sev}"}} {incident_counts[sev]}')
+    lines.extend([
+        "# HELP hermes_watchdog_notifications_suppressed_total Notifications held back since start, by reason",
+        "# TYPE hermes_watchdog_notifications_suppressed_total counter",
+    ])
+    for reason in sorted(suppressed_counts):
+        lines.append(f'hermes_watchdog_notifications_suppressed_total{{reason="{reason}"}} {suppressed_counts[reason]}')
     lines.extend([
         "# HELP hermes_watchdog_p0_escalations_open P0 incidents still breaching and tracked for reminder notifications",
         "# TYPE hermes_watchdog_p0_escalations_open gauge",

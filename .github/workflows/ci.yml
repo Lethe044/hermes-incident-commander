@@ -62,6 +62,20 @@ jobs:
           /tmp/wheel-venv/bin/hermes-ic-watchdog --print-example-config > /tmp/example.yaml
           /tmp/wheel-venv/bin/hermes-ic-watchdog --config /tmp/example.yaml --validate-config
 
+  manifests:
+    name: Kubernetes manifest validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate against Kubernetes 1.27 and 1.30 schemas (strict)
+        run: |
+          pip install kubernetes-validate
+          kubernetes-validate --strict -k 1.27 deploy/kubernetes/hermes-watchdog.yaml
+          kubernetes-validate --strict -k 1.30 deploy/kubernetes/hermes-watchdog.yaml
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

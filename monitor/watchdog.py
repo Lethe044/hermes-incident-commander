@@ -64,9 +64,11 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from monitor import __version__
+from monitor import checks as endpoint_checks
 from monitor.notifier import CHANNELS, Notifier
 from monitor.prometheus_exporter import (
     record_incident,
+    record_suppressed_notification,
     set_open_p0_escalations,
     start_metrics_server,
     update_latest_metrics,
@@ -77,6 +79,7 @@ HISTORY_LOG = INCIDENT_DIR / "history.jsonl"
 OPEN_INCIDENTS_FILE = INCIDENT_DIR / "open_pagerduty_incidents.json"
 PENDING_QUIET_FILE = INCIDENT_DIR / "pending_quiet_notifications.json"
 ESCALATION_FILE = INCIDENT_DIR / "p0_escalations.json"
+NOTIFY_RATE_FILE = INCIDENT_DIR / "notification_rate.json"
 
 DEFAULT_MODEL = "claude-sonnet-4-20250514"
 
@@ -141,6 +144,23 @@ class WatchdogConfig:
     # container rather than the whole host. Disk is unaffected.
     metrics_source: str = "host"
     cgroup_root: str = "/sys/fs/cgroup"
+    # Synthetic checks run on every poll (see monitor/checks.py). Each
+    # http check: {url, name?, expect_status?, contains?, timeout_seconds?,
+    # follow_redirects?}; each tcp check: {host, port, name?,
+    # timeout_seconds?}. Any failure is an "endpoint" breach.
+    http_checks: list[dict[str, Any]] = field(default_factory=list)
+    tcp_checks: list[dict[str, Any]] = field(default_factory=list)
+    # Process names that must be running (matched against the process name
+    # or the basename of argv[0]) - for hosts/containers without systemd.
+    # Any missing process is a "process" breach.
+    watched_processes: list[str] = field(default_factory=list)
+    # Incident-storm protection: at most this many notifications in any
+    # rolling hour (0 = unlimited, the default). Severities listed in
+    # rate_limit_exempt_severities always go out (and still count). The
+    # next notification that does go out says how many were held back.
+    # Reports and the index are never affected. See _rate_limit_allows().
+    max_notifications_per_hour: int = 0
+    rate_limit_exempt_severities: list[str] = field(default_factory=lambda: ["P0"])
 
     @classmethod
     def from_file(cls, path: str) -> WatchdogConfig:
@@ -279,6 +299,19 @@ def validate_config(path: str) -> tuple[list[str], list[str]]:
         )
 
     _validate_routing(cfg.notification_routing, errors, warnings)
+    if not isinstance(cfg.max_notifications_per_hour, int) or isinstance(cfg.max_notifications_per_hour, bool) \
+            or cfg.max_notifications_per_hour < 0:
+        errors.append(
+            f"'max_notifications_per_hour' must be an integer >= 0, got {cfg.max_notifications_per_hour!r}"
+        )
+    if not isinstance(cfg.rate_limit_exempt_severities, list) or not all(
+        s in _ROUTING_SEVERITIES for s in cfg.rate_limit_exempt_severities
+    ):
+        errors.append(
+            f"'rate_limit_exempt_severities' must be a list drawn from {list(_ROUTING_SEVERITIES)}, "
+            f"got {cfg.rate_limit_exempt_severities!r}"
+        )
+    endpoint_checks.validate_checks(cfg.http_checks, cfg.tcp_checks, cfg.watched_processes, errors, warnings)
 
     if not isinstance(cfg.heartbeat_url, str):
         errors.append(f"'heartbeat_url' must be a string, got {cfg.heartbeat_url!r}")
@@ -510,6 +543,11 @@ class Metrics:
     mem_percent: float
     disk_percent: float
     failed_services: list[str]
+    # Names (with a short reason) of failed http/tcp checks, missing
+    # watched processes, and the raw per-check results for /metrics.
+    failed_checks: list[str] = field(default_factory=list)
+    missing_processes: list[str] = field(default_factory=list)
+    check_results: list[dict[str, Any]] = field(default_factory=list)
 
     def breaches(self, cfg: WatchdogConfig) -> dict[str, bool]:
         cpu_threshold = cfg.cpu_threshold
@@ -533,6 +571,8 @@ class Metrics:
             "mem": self.mem_percent >= mem_threshold,
             "disk": self.disk_percent >= disk_threshold,
             "service": bool(self.failed_services),
+            "endpoint": bool(self.failed_checks),
+            "process": bool(self.missing_processes),
         }
 
 
@@ -678,12 +718,26 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
             except (FileNotFoundError, subprocess.TimeoutExpired):
                 pass  # systemd not available (e.g. macOS, containers) - skip gracefully
 
+    check_results: list[dict[str, Any]] = []
+    missing: list[str] = []
+    try:
+        check_results = endpoint_checks.run_checks(cfg.http_checks, cfg.tcp_checks)
+    except Exception as exc:  # noqa: BLE001 - a broken check must not stop CPU/mem/disk monitoring
+        print(f"  !! endpoint checks failed to run: {exc}")
+    try:
+        missing = endpoint_checks.find_missing_processes(cfg.watched_processes)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  !! process checks failed to run: {exc}")
+
     return Metrics(
         timestamp=datetime.now(timezone.utc).isoformat(),
         cpu_percent=cpu,
         mem_percent=mem,
         disk_percent=disk,
         failed_services=failed,
+        failed_checks=[f"{r['name']} ({r['detail']})" for r in check_results if not r["ok"]],
+        missing_processes=missing,
+        check_results=check_results,
     )
 
 
@@ -780,6 +834,10 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
         f"- Memory usage: {metrics.mem_percent:.1f}% (threshold {cfg.mem_threshold:.0f}%)\n"
         f"- Disk usage ({cfg.disk_path}): {metrics.disk_percent:.1f}% (threshold {cfg.disk_threshold:.0f}%)\n"
         f"- Failed systemd services: {metrics.failed_services or 'none'}\n"
+        f"- Failed HTTP/TCP endpoint checks: {metrics.failed_checks or 'none'} "
+        f"(use category \"network\" if these are the main problem)\n"
+        f"- Watched processes not running: {metrics.missing_processes or 'none'} "
+        f"(use category \"service\" if these are the main problem)\n"
         f"- Breached thresholds (sustained for {cfg.consecutive_breaches_required} consecutive "
         f"checks): {breached}\n\n"
         f"Recommended actions may only reference these allow-listed operations - do not "
@@ -814,7 +872,11 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
         }
 
 
-_CATEGORY_BY_BREACH_KEY = {"service": "service", "disk": "disk", "mem": "memory", "cpu": "cpu"}
+_CATEGORY_BY_BREACH_KEY = {
+    "service": "service", "process": "service", "endpoint": "network",
+    "disk": "disk", "mem": "memory", "cpu": "cpu",
+}
+_FALLBACK_BREACH_ORDER = ("service", "process", "endpoint", "disk", "mem", "cpu")
 
 
 def fallback_diagnosis(metrics: Metrics, breaches: dict[str, bool], reason: str) -> dict[str, Any]:
@@ -822,16 +884,19 @@ def fallback_diagnosis(metrics: Metrics, breaches: dict[str, bool], reason: str)
     API key, network/API error, rate limit). The incident is still
     recorded, indexed and paged - an outage of the triage model must never
     mean an outage of the alert itself. Severity is deliberately
-    conservative: a failed watched service is P1, a resource threshold is
-    P2. `recommended_actions` is always empty, so auto-remediation never
+    conservative: a failed watched service, a missing watched process or a
+    failed endpoint check is P1, a resource threshold is P2. `recommended_actions` is always empty, so auto-remediation never
     runs on a fallback diagnosis."""
-    breached = [k for k in ("service", "disk", "mem", "cpu") if breaches.get(k)]
+    breached = [k for k in _FALLBACK_BREACH_ORDER if breaches.get(k)]
     category = _CATEGORY_BY_BREACH_KEY.get(breached[0], "unknown") if breached else "unknown"
-    severity = "P1" if "service" in breached else "P2"
+    severity = "P1" if {"service", "process", "endpoint"} & set(breached) else "P2"
     summary = (
         f"Thresholds breached: {', '.join(breached) or 'none'} "
         f"(cpu={metrics.cpu_percent:.1f}%, mem={metrics.mem_percent:.1f}%, "
-        f"disk={metrics.disk_percent:.1f}%, failed services={metrics.failed_services or 'none'})."
+        f"disk={metrics.disk_percent:.1f}%, failed services={metrics.failed_services or 'none'}"
+        + (f", failed checks={metrics.failed_checks}" if metrics.failed_checks else "")
+        + (f", missing processes={metrics.missing_processes}" if metrics.missing_processes else "")
+        + ")."
     )
     return {
         "severity": severity,
@@ -848,6 +913,8 @@ def fallback_diagnosis(metrics: Metrics, breaches: dict[str, bool], reason: str)
             f"- Memory: {metrics.mem_percent:.1f}%\n"
             f"- Disk: {metrics.disk_percent:.1f}%\n"
             f"- Failed services: {metrics.failed_services or 'none'}\n"
+            f"- Failed endpoint checks: {metrics.failed_checks or 'none'}\n"
+            f"- Missing processes: {metrics.missing_processes or 'none'}\n"
             f"- Breached: {', '.join(breached) or 'none'}\n\n"
             f"No automatic remediation is attempted on a fallback diagnosis."
         ),
@@ -1124,6 +1191,10 @@ def check_p0_escalations(
         channels = route_channels(cfg, "P0", category)
         if channels == []:
             continue
+        allowed, rate_note = _rate_limit_allows(cfg, "P0", metrics.timestamp)
+        if not allowed:
+            record_suppressed_notification("rate_limit")
+            continue
 
         first_seen = _parse_iso(entry.get("first_seen", ""))
         open_minutes = (now - first_seen).total_seconds() / 60 if first_seen else 0.0
@@ -1132,7 +1203,7 @@ def check_p0_escalations(
         notifier.send_alert(
             severity="P0",
             title_text=f"{category} still unresolved (reminder {reminders}{cap})",
-            detail=(
+            detail=rate_note + (
                 f"P0 still unresolved after {open_minutes:.0f} min "
                 f"(first seen {entry.get('first_seen', 'unknown')}).\n"
                 f"Breached: {', '.join(keys)}\n"
@@ -1153,6 +1224,76 @@ def check_p0_escalations(
         _save_escalations(state)
     set_open_p0_escalations(len(state))
     return sent
+
+
+# ---------------------------------------------------------------------------
+# Notification rate limiting (incident-storm protection)
+# ---------------------------------------------------------------------------
+
+def _load_rate_state(path: Path | None = None) -> dict[str, Any]:
+    path = path if path is not None else NOTIFY_RATE_FILE
+    if not path.exists():
+        return {"sent": [], "suppressed": 0, "suppressed_since": None}
+    try:
+        data = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {"sent": [], "suppressed": 0, "suppressed_since": None}
+    if not isinstance(data, dict):
+        return {"sent": [], "suppressed": 0, "suppressed_since": None}
+    data.setdefault("sent", [])
+    data.setdefault("suppressed", 0)
+    data.setdefault("suppressed_since", None)
+    return data
+
+
+def _save_rate_state(data: dict[str, Any], path: Path | None = None) -> None:
+    path = path if path is not None else NOTIFY_RATE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def _rate_limit_allows(cfg: WatchdogConfig, severity: str, timestamp: str) -> tuple[bool, str]:
+    """Decides whether a notification that is otherwise about to be sent
+    may go out under `max_notifications_per_hour`, and records it if so.
+    Returns (allowed, note): `note` is non-empty when earlier
+    notifications were held back and this one should say so.
+
+    Fails open: if the limit is off, the timestamp can't be parsed, or the
+    state file can't be written, the notification is allowed - a
+    bookkeeping problem must never be the reason a page is lost."""
+    limit = cfg.max_notifications_per_hour
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        return True, ""
+    now = _parse_iso(timestamp)
+    if now is None:
+        return True, ""
+    try:
+        state = _load_rate_state()
+        cutoff = now.timestamp() - 3600
+        sent = []
+        for ts in state["sent"]:
+            dt = _parse_iso(ts)
+            if dt is not None and dt.timestamp() > cutoff:
+                sent.append(ts)
+        exempt = severity in (cfg.rate_limit_exempt_severities or [])
+        if not exempt and len(sent) >= limit:
+            state["sent"] = sent
+            state["suppressed"] = int(state.get("suppressed") or 0) + 1
+            state["suppressed_since"] = state.get("suppressed_since") or timestamp
+            _save_rate_state(state)
+            return False, ""
+        note = ""
+        if state.get("suppressed"):
+            note = (
+                f"{state['suppressed']} other notification(s) were held back by "
+                f"max_notifications_per_hour={limit} since {state.get('suppressed_since')} - "
+                "every incident is still in the reports and the dashboard.\n"
+            )
+        sent.append(timestamp)
+        _save_rate_state({"sent": sent, "suppressed": 0, "suppressed_since": None})
+        return True, note
+    except Exception:  # noqa: BLE001 - fail open, see docstring
+        return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -1241,6 +1382,8 @@ def write_incident(
             "actions": performed_actions,
             "report_file": str(report_path.name),
             "flapping": flap_info["is_flapping"],
+            "failed_checks": metrics.failed_checks,
+            "missing_processes": metrics.missing_processes,
         }) + "\n")
 
     # Best-effort: keep the local search index (monitor/incident_db.py) in
@@ -1344,9 +1487,24 @@ def handle_incident(
         since = pending_quiet.pop(category, {}).get("since", "an earlier quiet-hours window")
         _save_pending_quiet_notices(pending_quiet)
 
+    suppress_kind: str | None = None
+    if suppress_reason is not None:
+        suppress_kind = "flapping" if flap_info["is_flapping"] and flap_info["count"] > flap_info["flap_threshold"] \
+            else "quiet_hours"
     channels = route_channels(cfg, severity, category)
     if suppress_reason is None and channels == []:
         suppress_reason = f"notification_routing sends {severity} '{category}' incidents to no channels"
+        suppress_kind = "routing"
+
+    rate_note = ""
+    if suppress_reason is None and notifier.configured:
+        allowed, rate_note = _rate_limit_allows(cfg, severity, metrics.timestamp)
+        if not allowed:
+            suppress_reason = (
+                f"max_notifications_per_hour={cfg.max_notifications_per_hour} reached "
+                "(incident storm protection)"
+            )
+            suppress_kind = "rate_limit"
 
     notified = False
     if notifier.configured and suppress_reason is None:
@@ -1360,6 +1518,7 @@ def handle_incident(
                 f"Ongoing since {since} (suppressed during quiet hours - "
                 f"this is the first notification now that the window has closed).\n"
             ) + detail
+        detail = rate_note + detail
         notifier.send_alert(
             severity=severity,
             title_text=category,
@@ -1368,8 +1527,10 @@ def handle_incident(
             channels=channels,
         )
         notified = True
-    elif notifier.configured and not quiet:
-        print(f"  -> Notification suppressed ({suppress_reason} - see report)")
+    elif notifier.configured:
+        record_suppressed_notification(suppress_kind or "other")
+        if not quiet:
+            print(f"  -> Notification suppressed ({suppress_reason} - see report)")
 
     if severity == "P0":
         _track_p0_escalation(
@@ -1394,7 +1555,9 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
             f"[{metrics.timestamp}] cpu={metrics.cpu_percent:.1f}% "
             f"mem={metrics.mem_percent:.1f}% disk={metrics.disk_percent:.1f}% "
             f"failed_services={metrics.failed_services or 'none'} "
-            f"breach={breached_any}"
+            + (f"failed_checks={metrics.failed_checks} " if metrics.failed_checks else "")
+            + (f"missing_processes={metrics.missing_processes} " if metrics.missing_processes else "")
+            + f"breach={breached_any}"
         )
 
     if not breached_any:
@@ -1416,7 +1579,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
 
 
 def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int | None = None) -> None:
-    consecutive: dict[str, int] = {"cpu": 0, "mem": 0, "disk": 0, "service": 0}
+    consecutive: dict[str, int] = {}
     last_incident_at: dict[str, float] = {}
     iterations = 0
 
@@ -1440,7 +1603,7 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
         fired_keys: list[str] = []
         for key, is_breached in breaches.items():
             if is_breached:
-                consecutive[key] += 1
+                consecutive[key] = consecutive.get(key, 0) + 1
             else:
                 consecutive[key] = 0
 

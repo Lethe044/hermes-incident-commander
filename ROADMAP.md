@@ -24,16 +24,14 @@ the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
   install into a shared site-packages now that the project is on PyPI.
   Breaking change for anyone importing them directly, so it needs a
   deprecation path (re-export shims for at least one minor release).
-- **Digest in the offline dashboard** - render the same `--digest`
-  summary (trend vs previous period, recurring categories) at the top of
-  `monitor/dashboard.py`'s HTML, so the dashboard and the weekly chat
-  digest tell the same story.
-- **Per-channel rate limiting** - cap how many alerts per hour a single
-  channel can receive during an incident storm (on top of the existing
-  flapping throttle), with one "N more alerts suppressed" summary.
-- **Kubernetes manifests / Helm chart** - a DaemonSet example using the
-  published image and `--metrics-source cgroup`, with the same hardening
-  as `docker-compose.example.yml`.
+- **Helm chart** - the DaemonSet in `deploy/kubernetes/` as a chart with
+  values for thresholds, checks, routing and the Secret name, published
+  alongside the image.
+- **TLS certificate expiry checks** - an `expires_within_days` option on
+  `http_checks` (or a separate `tls_checks` list) that raises a P2 before a
+  certificate runs out, using only the stdlib `ssl` module.
+- **DNS checks** - resolve a name and optionally assert the answer, for
+  catching broken records before users do.
 
 ## Explicitly out of scope (for now)
 
