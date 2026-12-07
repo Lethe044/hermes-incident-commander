@@ -10,6 +10,7 @@ working unchanged:
     hermes-ic digest [--days N] [--send]      # = hermes-ic-search --digest ...
     hermes-ic dashboard [dashboard options]   # = hermes-ic-dashboard
     hermes-ic notify-test                     # = hermes-ic-notify-test
+    hermes-ic maintenance start|extend|status|end   # hold notifications during planned work
     hermes-ic version
 
 Each subcommand hands its remaining arguments to the existing module's own
@@ -32,6 +33,7 @@ commands:
   digest        summary of recent incidents (same as: db --digest ...)
   dashboard     generate the offline HTML dashboard
   notify-test   send a test message to every configured notification channel
+  maintenance   hold notifications during planned work: start | extend | status | end
   version       print the version
 
 Run `hermes-ic <command> --help` for that command's options."""
@@ -63,6 +65,7 @@ COMMANDS: dict[str, Callable[[], None]] = {
     "digest": _db,
     "dashboard": _dashboard,
     "notify-test": _notify_test,
+    "maintenance": lambda: None,  # dispatched directly in main(), see below
 }
 
 
@@ -82,6 +85,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if command == "digest":
         rest = ["--digest", *rest]
+    if command == "maintenance":
+        from monitor import maintenance
+        try:
+            return maintenance.main(rest)
+        except SystemExit as exc:  # argparse --help / usage errors
+            code = exc.code
+            return code if isinstance(code, int) else (0 if code is None else 1)
 
     saved_argv = sys.argv
     sys.argv = [f"hermes-ic {command}", *rest]

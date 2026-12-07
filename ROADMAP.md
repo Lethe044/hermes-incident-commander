@@ -26,13 +26,12 @@ the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
   deprecation path (re-export shims for at least one minor release).
 - **Helm chart** - the DaemonSet in `deploy/kubernetes/` as a chart with
   values for thresholds, checks, routing and the Secret name, published
-  alongside the image.
-- **TLS certificate expiry checks** - an `expires_within_days` option on
-  `http_checks` (or a separate `tls_checks` list) that raises a P2 before a
-  certificate runs out, using only the stdlib `ssl` module.
-- **DNS checks** - resolve a name and optionally assert the answer, for
-  catching broken records before users do.
-
+  alongside the image. Waiting on `helm lint`/`helm template` being part of
+  CI, so the chart is tested like everything else.
+- **Shared maintenance windows for multi-node setups** - today each
+  watchdog keeps its own maintenance state; an optional shared location
+  (e.g. a mounted file or a ConfigMap) would let one command cover a whole
+  fleet.
 ## Explicitly out of scope (for now)
 
 - Anything that would give the watchdog's model arbitrary shell access.

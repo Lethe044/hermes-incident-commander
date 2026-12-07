@@ -29,6 +29,17 @@ routing, quiet hours and so on (validate locally first with
 `hermes-ic watch --config watchdog.yaml --validate-config`), then
 `kubectl rollout restart` the DaemonSet.
 
+## Maintenance windows
+
+Maintenance state is per pod (it lives in the pod's `emptyDir`), so start
+a window on every node's watchdog:
+
+```bash
+for pod in $(kubectl -n hermes-incident-commander get pods -l app.kubernetes.io/component=watchdog -o name); do
+  kubectl -n hermes-incident-commander exec "$pod" -- hermes-ic maintenance start --minutes 30 --reason "cluster upgrade"
+done
+```
+
 ## Security
 
 The namespace enforces the Kubernetes

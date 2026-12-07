@@ -34,9 +34,10 @@ _SEVERITIES = ("P0", "P1", "P2", "P3")
 _incident_counts: dict[str, int] = {sev: 0 for sev in _SEVERITIES}
 # Why a notification was held back - always exported (at 0) for the same
 # reason as the severities above.
-_SUPPRESSION_REASONS = ("flapping", "quiet_hours", "routing", "rate_limit")
+_SUPPRESSION_REASONS = ("flapping", "quiet_hours", "maintenance", "routing", "rate_limit")
 _suppressed_counts: dict[str, int] = {r: 0 for r in _SUPPRESSION_REASONS}
 _open_p0_escalations = 0
+_in_maintenance = False
 
 
 def _label(value: Any) -> str:
@@ -90,6 +91,13 @@ def record_suppressed_notification(reason: str) -> None:
         _suppressed_counts[key] = _suppressed_counts.get(key, 0) + 1
 
 
+def set_in_maintenance(active: bool) -> None:
+    """Publishes hermes_watchdog_in_maintenance (see monitor/maintenance.py)."""
+    global _in_maintenance
+    with _lock:
+        _in_maintenance = bool(active)
+
+
 def set_open_p0_escalations(count: int) -> None:
     """Publishes how many P0 incidents are currently tracked for reminder
     notifications (see watchdog.check_p0_escalations)."""
@@ -100,8 +108,9 @@ def set_open_p0_escalations(count: int) -> None:
 
 def reset_counters() -> None:
     """Resets the in-process counters. Only meant for tests."""
-    global _open_p0_escalations
+    global _open_p0_escalations, _in_maintenance
     with _lock:
+        _in_maintenance = False
         _incident_counts.clear()
         _incident_counts.update({sev: 0 for sev in _SEVERITIES})
         _suppressed_counts.clear()
@@ -121,6 +130,7 @@ def render_prometheus_text() -> str:
         incident_counts = dict(_incident_counts)
         suppressed_counts = dict(_suppressed_counts)
         open_p0 = _open_p0_escalations
+        in_maintenance = _in_maintenance
 
     if metrics is None:
         return "# Hermes Incident Commander watchdog has not completed a check yet\n"
@@ -167,6 +177,14 @@ def render_prometheus_text() -> str:
                     f'hermes_watchdog_check_latency_seconds{{name="{_label(r["name"])}",'
                     f'type="{_label(r["type"])}"}} {r["latency_seconds"]}'
                 )
+    tls_results = [r for r in check_results if r.get("type") == "tls" and r.get("expires_in_days") is not None]
+    if tls_results:
+        lines.extend([
+            "# HELP hermes_watchdog_cert_expiry_days Days until a tls_checks certificate expires (negative = expired)",
+            "# TYPE hermes_watchdog_cert_expiry_days gauge",
+        ])
+        for r in tls_results:
+            lines.append(f'hermes_watchdog_cert_expiry_days{{name="{_label(r["name"])}"}} {r["expires_in_days"]}')
     lines.extend([
         "# HELP hermes_watchdog_flapping Whether the current incident's category is flapping (1) or not (0)",
         "# TYPE hermes_watchdog_flapping gauge",
@@ -174,6 +192,9 @@ def render_prometheus_text() -> str:
         "# HELP hermes_watchdog_in_quiet_hours Whether the watchdog is currently inside a configured quiet-hours window (1) or not (0)",
         "# TYPE hermes_watchdog_in_quiet_hours gauge",
         f"hermes_watchdog_in_quiet_hours {1 if in_quiet_hours else 0}",
+        "# HELP hermes_watchdog_in_maintenance Whether a maintenance window (hermes-ic maintenance) is active",
+        "# TYPE hermes_watchdog_in_maintenance gauge",
+        f"hermes_watchdog_in_maintenance {1 if in_maintenance else 0}",
         "# HELP hermes_watchdog_incidents_total Incident reports written since the watchdog started, by severity",
         "# TYPE hermes_watchdog_incidents_total counter",
     ])

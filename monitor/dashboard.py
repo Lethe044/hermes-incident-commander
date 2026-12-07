@@ -296,11 +296,11 @@ def week_panel(summary: dict[str, Any]) -> str:
     else:
         trend = '<span style="color:#8b949e">no change</span>'
     days = summary["days"]
-    lines = [
+    lines = [(
         f'<div class="week-headline"><span class="week-total">{summary["total"]}</span> '
         f'incident(s) in the last {days} days · {trend} than the {days} days before '
         f'({summary["previous_total"]})</div>'
-    ]
+    )]
     if summary["recurring_categories"]:
         chips = "".join(
             f'<button type="button" class="chip" onclick="filterByCategory({html.escape(json.dumps(c))})">'

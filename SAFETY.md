@@ -96,6 +96,15 @@ And in 2.11.0:
   incidents: detection, reports, the index and P0 tracking are unaffected,
   P0s are exempt by default, and it fails open - if its state can't be
   read or written, the notification goes out.
+- **TLS and DNS checks (2.12.0)** are read-only too: a TLS check
+  completes a handshake with normal certificate verification (it never
+  disables verification - use `ca_file` for an internal CA) and sends no
+  application data; a DNS check is a lookup through the system resolver.
+- **Maintenance windows (2.12.0)** can only hold notifications, never
+  detection or reports, always have an end time at most a week away, and
+  are written by a CLI that must run as the watchdog's own user, so anyone
+  who can start one could already edit the watchdog's config. A malformed
+  or unreadable maintenance file counts as "no window".
 - **The Kubernetes DaemonSet** (`deploy/kubernetes/`) runs in a namespace
   that enforces the `restricted` Pod Security Standard and complies with
   it: non-root, read-only root filesystem, no privilege escalation, all

@@ -9,6 +9,11 @@ and systemd units:
                         contains a given string.
     tcp_checks:         open a TCP connection to host:port (a database, a
                         cache, an SMTP relay...).
+    tls_checks:         complete a TLS handshake (certificate verified as
+                        usual) and fail when the certificate expires within
+                        `warn_days` days (default 14).
+    dns_checks:         resolve a hostname; optionally require specific
+                        addresses in the answer.
     watched_processes:  a process with this name must be running - for
                         hosts or containers without systemd.
 
@@ -22,6 +27,7 @@ from __future__ import annotations
 
 import os
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -32,13 +38,15 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_BODY_BYTES = 1024 * 1024  # how much of a response `contains` looks at
 MAX_PARALLEL_CHECKS = 8
 MAX_CHECK_TIMEOUT_SECONDS = 60
+DEFAULT_TLS_WARN_DAYS = 14
+CHECK_TYPES = ("http", "tcp", "tls", "dns")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Used when a check sets follow_redirects: false, so a 301/302 is
     reported as-is instead of being followed."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
@@ -65,6 +73,10 @@ def check_name(check: dict[str, Any], kind: str) -> str:
         return name.strip()
     if kind == "http":
         return str(check.get("url", "http-check"))
+    if kind == "dns":
+        return f"dns:{check.get('hostname', '?')}"
+    if kind == "tls":
+        return f"tls:{check.get('host', '?')}:{check.get('port', 443)}"
     return f"{check.get('host', 'tcp-check')}:{check.get('port', '?')}"
 
 
@@ -145,17 +157,106 @@ def run_tcp_check(check: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def run_checks(http_checks: list[Any], tcp_checks: list[Any]) -> list[dict[str, Any]]:
-    """Runs every configured HTTP and TCP check in parallel (bounded), so
-    a few slow endpoints can't stretch a poll by the sum of their
-    timeouts. Malformed entries are skipped. Results keep config order."""
+def run_tls_check(check: dict[str, Any], _now: float | None = None) -> dict[str, Any]:
+    """Completes a TLS handshake with normal certificate verification
+    (system trust store, or `ca_file` for an internal CA) and SNI, then
+    fails if the certificate expires within `warn_days` days. A handshake
+    or verification failure is a failure too. Never raises. The result
+    carries `expires_in_days` (None when unknown). `_now` is for tests."""
+    name = check_name(check, "tls")
+    result: dict[str, Any] = {
+        "name": name, "type": "tls", "ok": False, "latency_seconds": None, "detail": "", "expires_in_days": None,
+    }
+    host, port = check.get("host"), check.get("port", 443)
+    if not isinstance(host, str) or not host or isinstance(port, bool) or not isinstance(port, int) \
+            or not 1 <= port <= 65535:
+        result["detail"] = "invalid host/port"
+        return result
+    warn_days = check.get("warn_days", DEFAULT_TLS_WARN_DAYS)
+    if isinstance(warn_days, bool) or not isinstance(warn_days, int) or warn_days < 0:
+        warn_days = DEFAULT_TLS_WARN_DAYS
+    server_name = check.get("server_name") or host
+
+    start = time.monotonic()
+    try:
+        context = ssl.create_default_context(cafile=check.get("ca_file") or None)
+        with socket.create_connection((host, port), timeout=_timeout(check)) as sock, \
+                context.wrap_socket(sock, server_hostname=server_name) as tls:
+            cert = tls.getpeercert() or {}
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        result["latency_seconds"] = round(time.monotonic() - start, 3)
+        reason = getattr(exc, "verify_message", None) or getattr(exc, "reason", None) or exc
+        result["detail"] = f"TLS handshake failed: {reason}"[:200]
+        return result
+    result["latency_seconds"] = round(time.monotonic() - start, 3)
+
+    not_after = cert.get("notAfter")
+    if not not_after:
+        result["detail"] = "certificate has no expiry date"
+        return result
+    expires_at = ssl.cert_time_to_seconds(not_after)
+    now = _now if _now is not None else time.time()
+    days_left = (expires_at - now) / 86400
+    result["expires_in_days"] = round(days_left, 1)
+    expiry_date = time.strftime("%Y-%m-%d", time.gmtime(expires_at))
+    if days_left < 0:
+        result["detail"] = f"certificate EXPIRED {abs(days_left):.0f} day(s) ago ({expiry_date})"
+    elif days_left <= warn_days:
+        result["detail"] = f"certificate expires in {days_left:.0f} day(s) ({expiry_date}), warn_days={warn_days}"
+    else:
+        result["ok"] = True
+        result["detail"] = f"certificate valid for {days_left:.0f} more day(s) ({expiry_date})"
+    return result
+
+
+def run_dns_check(check: dict[str, Any], _resolve: Any = None) -> dict[str, Any]:
+    """Resolves `hostname` (IPv4 and IPv6, via the system resolver). Fails
+    if it doesn't resolve or, when `expect` is given, if any expected
+    address is missing from the answer. Never raises. `_resolve` is for
+    tests."""
+    name = check_name(check, "dns")
+    result: dict[str, Any] = {"name": name, "type": "dns", "ok": False, "latency_seconds": None, "detail": ""}
+    hostname = check.get("hostname")
+    if not isinstance(hostname, str) or not hostname:
+        result["detail"] = "invalid hostname"
+        return result
+    resolve = _resolve or socket.getaddrinfo
+    start = time.monotonic()
+    try:
+        answers = sorted({info[4][0] for info in resolve(hostname, None, 0, socket.SOCK_STREAM)})
+    except (OSError, UnicodeError) as exc:
+        result["latency_seconds"] = round(time.monotonic() - start, 3)
+        result["detail"] = f"does not resolve: {exc}"[:200]
+        return result
+    result["latency_seconds"] = round(time.monotonic() - start, 3)
+    expect = check.get("expect")
+    expected = [expect] if isinstance(expect, str) else (expect if isinstance(expect, list) else [])
+    missing = [a for a in expected if a not in answers]
+    shown = ", ".join(answers[:4]) + (" ..." if len(answers) > 4 else "")
+    if missing:
+        result["detail"] = f"resolves to {shown} - missing expected {', '.join(map(str, missing))}"
+        return result
+    result["ok"] = True
+    result["detail"] = f"resolves to {shown}"
+    return result
+
+
+def run_checks(
+    http_checks: list[Any],
+    tcp_checks: list[Any],
+    tls_checks: list[Any] | None = None,
+    dns_checks: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Runs every configured HTTP, TCP, TLS and DNS check in parallel
+    (bounded), so a few slow endpoints can't stretch a poll by the sum of
+    their timeouts. Malformed entries are skipped. Results keep config
+    order (http, tcp, tls, dns)."""
     jobs: list[tuple[Any, dict[str, Any]]] = []
-    for check in http_checks if isinstance(http_checks, list) else []:
-        if isinstance(check, dict):
-            jobs.append((run_http_check, check))
-    for check in tcp_checks if isinstance(tcp_checks, list) else []:
-        if isinstance(check, dict):
-            jobs.append((run_tcp_check, check))
+    for fn, checks in ((run_http_check, http_checks), (run_tcp_check, tcp_checks),
+                       (run_tls_check, tls_checks), (run_dns_check, dns_checks)):
+        for check in checks if isinstance(checks, list) else []:
+            if isinstance(check, dict):
+                jobs.append((fn, check))
     if not jobs:
         return []
     with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_CHECKS, len(jobs))) as pool:
@@ -186,7 +287,13 @@ def find_missing_processes(names: list[Any], process_iter: Any = None) -> list[s
 
 
 def validate_checks(
-    http_checks: Any, tcp_checks: Any, watched_processes: Any, errors: list[str], warnings: list[str],
+    http_checks: Any,
+    tcp_checks: Any,
+    watched_processes: Any,
+    errors: list[str],
+    warnings: list[str],
+    tls_checks: Any = None,
+    dns_checks: Any = None,
 ) -> None:
     """Config validation for --validate-config (pure: appends to the given
     lists, never raises or prints)."""
@@ -250,6 +357,59 @@ def validate_checks(
                 if key not in {"name", "host", "port", "timeout_seconds"}:
                     warnings.append(f"'{label}' has unknown key '{key}' (typo?) - it will be ignored")
             _common(label, check, "tcp")
+
+    if tls_checks is not None:
+        if not isinstance(tls_checks, list):
+            errors.append("'tls_checks' must be a list of {host, port?, name?, warn_days?, server_name?, ca_file?, timeout_seconds?}")
+        else:
+            for i, check in enumerate(tls_checks):
+                label = f"tls_checks[{i}]"
+                if not isinstance(check, dict):
+                    errors.append(f"'{label}' must be a mapping with a 'host' key")
+                    continue
+                if not isinstance(check.get("host"), str) or not check.get("host"):
+                    errors.append(f"'{label}.host' must be a non-empty string")
+                port = check.get("port", 443)
+                if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                    errors.append(f"'{label}.port' must be an integer between 1 and 65535, got {port!r}")
+                warn_days = check.get("warn_days", DEFAULT_TLS_WARN_DAYS)
+                if isinstance(warn_days, bool) or not isinstance(warn_days, int) or warn_days < 0:
+                    errors.append(f"'{label}.warn_days' must be an integer >= 0, got {warn_days!r}")
+                ca_file = check.get("ca_file")
+                if ca_file is not None and (not isinstance(ca_file, str) or not os.path.isfile(ca_file)):
+                    warnings.append(f"'{label}.ca_file' {ca_file!r} does not exist on this host")
+                if "server_name" in check and not isinstance(check["server_name"], str):
+                    errors.append(f"'{label}.server_name' must be a string")
+                for key in check:
+                    if key not in {"name", "host", "port", "warn_days", "server_name", "ca_file", "timeout_seconds"}:
+                        warnings.append(f"'{label}' has unknown key '{key}' (typo?) - it will be ignored")
+                _common(label, check, "tls")
+
+    if dns_checks is not None:
+        if not isinstance(dns_checks, list):
+            errors.append("'dns_checks' must be a list of {hostname, expect?, name?}")
+        else:
+            for i, check in enumerate(dns_checks):
+                label = f"dns_checks[{i}]"
+                if not isinstance(check, dict):
+                    errors.append(f"'{label}' must be a mapping with a 'hostname' key")
+                    continue
+                if not isinstance(check.get("hostname"), str) or not check.get("hostname"):
+                    errors.append(f"'{label}.hostname' must be a non-empty string")
+                expect = check.get("expect")
+                if expect is not None and not (
+                    isinstance(expect, str)
+                    or (isinstance(expect, list) and expect and all(isinstance(a, str) and a for a in expect))
+                ):
+                    errors.append(f"'{label}.expect' must be an address or a non-empty list of addresses")
+                if "timeout_seconds" in check:
+                    warnings.append(
+                        f"'{label}.timeout_seconds' is ignored - DNS lookups use the system resolver's timeout"
+                    )
+                for key in check:
+                    if key not in {"name", "hostname", "expect", "timeout_seconds"}:
+                        warnings.append(f"'{label}' has unknown key '{key}' (typo?) - it will be ignored")
+                _common(label, check, "dns")
 
     if not isinstance(watched_processes, list) or not all(
         isinstance(p, str) and p for p in watched_processes

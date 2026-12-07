@@ -63,12 +63,13 @@ except ImportError:
     ANTHROPIC_AVAILABLE = False
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from monitor import __version__
+from monitor import __version__, maintenance
 from monitor import checks as endpoint_checks
 from monitor.notifier import CHANNELS, Notifier
 from monitor.prometheus_exporter import (
     record_incident,
     record_suppressed_notification,
+    set_in_maintenance,
     set_open_p0_escalations,
     start_metrics_server,
     update_latest_metrics,
@@ -150,6 +151,12 @@ class WatchdogConfig:
     # timeout_seconds?}. Any failure is an "endpoint" breach.
     http_checks: list[dict[str, Any]] = field(default_factory=list)
     tcp_checks: list[dict[str, Any]] = field(default_factory=list)
+    # tls: {host, port? (443), name?, warn_days? (14), server_name?,
+    # ca_file?, timeout_seconds?} - a failing/expiring certificate is a
+    # "certificate" breach. dns: {hostname, expect?, name?} - a failure is an
+    # "endpoint" breach like http/tcp.
+    tls_checks: list[dict[str, Any]] = field(default_factory=list)
+    dns_checks: list[dict[str, Any]] = field(default_factory=list)
     # Process names that must be running (matched against the process name
     # or the basename of argv[0]) - for hosts/containers without systemd.
     # Any missing process is a "process" breach.
@@ -311,7 +318,10 @@ def validate_config(path: str) -> tuple[list[str], list[str]]:
             f"'rate_limit_exempt_severities' must be a list drawn from {list(_ROUTING_SEVERITIES)}, "
             f"got {cfg.rate_limit_exempt_severities!r}"
         )
-    endpoint_checks.validate_checks(cfg.http_checks, cfg.tcp_checks, cfg.watched_processes, errors, warnings)
+    endpoint_checks.validate_checks(
+        cfg.http_checks, cfg.tcp_checks, cfg.watched_processes, errors, warnings,
+        tls_checks=cfg.tls_checks, dns_checks=cfg.dns_checks,
+    )
 
     if not isinstance(cfg.heartbeat_url, str):
         errors.append(f"'heartbeat_url' must be a string, got {cfg.heartbeat_url!r}")
@@ -571,9 +581,15 @@ class Metrics:
             "mem": self.mem_percent >= mem_threshold,
             "disk": self.disk_percent >= disk_threshold,
             "service": bool(self.failed_services),
-            "endpoint": bool(self.failed_checks),
+            "endpoint": self._endpoint_breached(),
             "process": bool(self.missing_processes),
+            "certificate": any(not r.get("ok") and r.get("type") == "tls" for r in self.check_results),
         }
+
+    def _endpoint_breached(self) -> bool:
+        if not self.check_results:
+            return bool(self.failed_checks)
+        return any(not r.get("ok") and r.get("type") != "tls" for r in self.check_results)
 
 
 def _read_cgroup_file(root: Path, name: str) -> str:
@@ -721,7 +737,7 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
     check_results: list[dict[str, Any]] = []
     missing: list[str] = []
     try:
-        check_results = endpoint_checks.run_checks(cfg.http_checks, cfg.tcp_checks)
+        check_results = endpoint_checks.run_checks(cfg.http_checks, cfg.tcp_checks, cfg.tls_checks, cfg.dns_checks)
     except Exception as exc:  # noqa: BLE001 - a broken check must not stop CPU/mem/disk monitoring
         print(f"  !! endpoint checks failed to run: {exc}")
     try:
@@ -834,8 +850,9 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
         f"- Memory usage: {metrics.mem_percent:.1f}% (threshold {cfg.mem_threshold:.0f}%)\n"
         f"- Disk usage ({cfg.disk_path}): {metrics.disk_percent:.1f}% (threshold {cfg.disk_threshold:.0f}%)\n"
         f"- Failed systemd services: {metrics.failed_services or 'none'}\n"
-        f"- Failed HTTP/TCP endpoint checks: {metrics.failed_checks or 'none'} "
-        f"(use category \"network\" if these are the main problem)\n"
+        f"- Failed HTTP/TCP/TLS/DNS checks: {metrics.failed_checks or 'none'} "
+        f"(use category \"network\" if these are the main problem; an expiring or invalid TLS "
+        f"certificate is usually P2, P1 if it has already expired)\n"
         f"- Watched processes not running: {metrics.missing_processes or 'none'} "
         f"(use category \"service\" if these are the main problem)\n"
         f"- Breached thresholds (sustained for {cfg.consecutive_breaches_required} consecutive "
@@ -873,10 +890,10 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
 
 
 _CATEGORY_BY_BREACH_KEY = {
-    "service": "service", "process": "service", "endpoint": "network",
+    "service": "service", "process": "service", "endpoint": "network", "certificate": "network",
     "disk": "disk", "mem": "memory", "cpu": "cpu",
 }
-_FALLBACK_BREACH_ORDER = ("service", "process", "endpoint", "disk", "mem", "cpu")
+_FALLBACK_BREACH_ORDER = ("service", "process", "endpoint", "certificate", "disk", "mem", "cpu")
 
 
 def fallback_diagnosis(metrics: Metrics, breaches: dict[str, bool], reason: str) -> dict[str, Any]:
@@ -1140,6 +1157,17 @@ def _track_p0_escalation(
         pass
 
 
+def _maintenance_at(timestamp: str) -> dict[str, Any] | None:
+    """The maintenance window active at `timestamp`, if any. Also
+    publishes hermes_watchdog_in_maintenance. Never raises."""
+    try:
+        window = maintenance.active_window(timestamp)
+    except Exception:  # noqa: BLE001 - an unreadable state file must not stop monitoring
+        window = None
+    set_in_maintenance(window is not None)
+    return window
+
+
 def check_p0_escalations(
     metrics: Metrics,
     breaches: dict[str, bool],
@@ -1176,7 +1204,8 @@ def check_p0_escalations(
         renotify_minutes = cfg.p0_renotify_minutes
         if not isinstance(renotify_minutes, int) or renotify_minutes <= 0 or now is None:
             continue
-        if not notifier.configured or in_quiet_hours(metrics.timestamp, cfg.quiet_hours):
+        if not notifier.configured or in_quiet_hours(metrics.timestamp, cfg.quiet_hours) \
+                or _maintenance_at(metrics.timestamp) is not None:
             continue
         max_reminders = cfg.p0_renotify_max if isinstance(cfg.p0_renotify_max, int) else 0
         reminders = int(entry.get("reminders", 0))
@@ -1459,17 +1488,30 @@ def handle_incident(
     # (2) a configured quiet-hours window (e.g. a known nightly batch job).
     # Either one suppresses the page; the report and history.jsonl always
     # record every occurrence regardless.
-    is_currently_quiet = in_quiet_hours(metrics.timestamp, cfg.quiet_hours)
-    update_latest_metrics(metrics, breaches, is_flapping=flap_info["is_flapping"], in_quiet_hours=is_currently_quiet)
+    in_quiet_window = in_quiet_hours(metrics.timestamp, cfg.quiet_hours)
+    maintenance_window = _maintenance_at(metrics.timestamp)
+    # A maintenance window behaves like quiet hours for everything below,
+    # including the "still ongoing" notice once it ends.
+    is_currently_quiet = in_quiet_window or maintenance_window is not None
+    update_latest_metrics(metrics, breaches, is_flapping=flap_info["is_flapping"], in_quiet_hours=in_quiet_window)
 
     suppress_reason: str | None = None
+    suppress_kind: str | None = None
     if flap_info["is_flapping"] and flap_info["count"] > flap_info["flap_threshold"]:
         suppress_reason = (
             f"still flapping: {flap_info['count']} '{category}' "
             f"incidents in the last {flap_info['window_minutes']} min, already alerted once"
         )
-    elif is_currently_quiet:
+        suppress_kind = "flapping"
+    elif maintenance_window is not None:
+        reason = maintenance_window.get("reason")
+        suppress_reason = f"inside a maintenance window until {maintenance_window['until']}" + (
+            f" ({reason})" if reason else ""
+        )
+        suppress_kind = "maintenance"
+    elif in_quiet_window:
         suppress_reason = "inside a configured quiet-hours window"
+        suppress_kind = "quiet_hours"
 
     # If we're still inside quiet hours, remember when this category first
     # started breaching so a "still ongoing" notification can go out the
@@ -1487,10 +1529,6 @@ def handle_incident(
         since = pending_quiet.pop(category, {}).get("since", "an earlier quiet-hours window")
         _save_pending_quiet_notices(pending_quiet)
 
-    suppress_kind: str | None = None
-    if suppress_reason is not None:
-        suppress_kind = "flapping" if flap_info["is_flapping"] and flap_info["count"] > flap_info["flap_threshold"] \
-            else "quiet_hours"
     channels = route_channels(cfg, severity, category)
     if suppress_reason is None and channels == []:
         suppress_reason = f"notification_routing sends {severity} '{category}' incidents to no channels"
@@ -1515,7 +1553,7 @@ def handle_incident(
         )
         if resuming_after_quiet_hours:
             detail = (
-                f"Ongoing since {since} (suppressed during quiet hours - "
+                f"Ongoing since {since} (suppressed during quiet hours / maintenance - "
                 f"this is the first notification now that the window has closed).\n"
             ) + detail
         detail = rate_note + detail
@@ -1547,6 +1585,7 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     breached_any = any(breaches.values())
     update_latest_metrics(metrics, breaches)
     _maybe_update_baseline(cfg, metrics)
+    _maintenance_at(metrics.timestamp)
 
     open_incidents = _resolve_recovered_breaches(breaches, notifier, quiet=quiet)
 
@@ -1591,6 +1630,7 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
         breaches = metrics.breaches(cfg)
         update_latest_metrics(metrics, breaches)
         _maybe_update_baseline(cfg, metrics)
+        _maintenance_at(metrics.timestamp)
 
         print(
             f"[{metrics.timestamp}] cpu={metrics.cpu_percent:.1f}% "
@@ -1638,6 +1678,27 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
 # CLI
 # ---------------------------------------------------------------------------
 
+def print_check_results(cfg: WatchdogConfig) -> int:
+    """`--test-checks`: runs every configured check once and prints a
+    table. Returns the process exit code: 0 if all passed (or none are
+    configured), 1 if any failed. Read-only - nothing is recorded."""
+    results = endpoint_checks.run_checks(cfg.http_checks, cfg.tcp_checks, cfg.tls_checks, cfg.dns_checks)
+    missing = endpoint_checks.find_missing_processes(cfg.watched_processes) if cfg.watched_processes else []
+    rows = [(r["type"], r["name"], r["ok"], r["latency_seconds"], r["detail"]) for r in results]
+    rows += [("process", p, p not in missing, None, "running" if p not in missing else "not running")
+             for p in (cfg.watched_processes if isinstance(cfg.watched_processes, list) else [])]
+    if not rows:
+        print("No checks configured (http_checks, tcp_checks, tls_checks, dns_checks, watched_processes).")
+        return 0
+    name_width = min(max(len(str(r[1])) for r in rows), 48)
+    for kind, name, ok, latency, detail in rows:
+        timing = f"{latency * 1000:7.0f} ms" if latency is not None else " " * 10
+        print(f"{'PASS' if ok else 'FAIL'}  {kind:<7} {str(name)[:name_width]:<{name_width}}  {timing}  {detail}")
+    failed = sum(1 for r in rows if not r[2])
+    print(f"\n{len(rows) - failed}/{len(rows)} check(s) passed.")
+    return 1 if failed else 0
+
+
 def example_config_path() -> Path | None:
     """Location of the annotated example config. It sits next to this
     module both in a git checkout and in an installed wheel (it's declared
@@ -1682,6 +1743,11 @@ def main() -> None:
         "--validate-config", action="store_true",
         help="Check the file passed to --config for typos and invalid allow-list entries, "
              "print what it would resolve to, and exit without starting the watchdog",
+    )
+    parser.add_argument(
+        "--test-checks", action="store_true",
+        help="Run every configured HTTP/TCP/TLS/DNS check and watched-process check once, print "
+             "the results, and exit (1 if any failed). No incident, notification or report.",
     )
     parser.add_argument(
         "--print-example-config", action="store_true",
@@ -1746,6 +1812,9 @@ def main() -> None:
         sys.exit(1 if errors else 0)
 
     cfg = WatchdogConfig.from_file(args.config) if args.config else WatchdogConfig()
+
+    if args.test_checks:
+        sys.exit(print_check_results(cfg))
     if args.auto_remediate:
         cfg.auto_remediate = True
     if args.adaptive_thresholds:

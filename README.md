@@ -16,7 +16,28 @@ no Hermes installation required.
 
 ---
 
-## What's New in 2.11.0
+## What's New in 2.12.0
+
+- 🔐 **TLS certificate checks** - `tls_checks` completes a real TLS
+  handshake (normal verification, SNI, optional internal CA) and raises a
+  `certificate` breach when a certificate is invalid or expires within
+  `warn_days` (default 14). Days left are exported as
+  `hermes_watchdog_cert_expiry_days` and shown in Grafana.
+- 🧭 **DNS checks** - `dns_checks` makes sure a name resolves, and
+  optionally that the answer contains the addresses you expect.
+- 🛠️ **Maintenance mode** - `hermes-ic maintenance start --minutes 45
+  --reason "db migration"` holds notifications during planned work, while
+  incidents are still detected and recorded. Every window has an end
+  (at most a week), so a forgotten one can't silence you forever; if
+  something is still broken when it ends, you get a "still ongoing"
+  notification.
+- ✅ **`--test-checks`** - run every configured HTTP/TCP/TLS/DNS/process
+  check once and get a PASS/FAIL table, without recording anything.
+  Handy while writing a config, and in deploy pipelines (exit code 1 on
+  any failure).
+
+<details>
+<summary><b>2.11.0</b></summary>
 
 - 🌐 **HTTP, TCP and process checks** - "is my site returning 200 and
   saying `ok`?", "does Postgres accept connections on 5432?", "is
@@ -37,6 +58,8 @@ no Hermes installation required.
   `hermes-ic digest` summary.
 - 🐛 Dashboard fixes: the tallest severity bar's count label was clipped,
   and the summary cards stacked vertically in some rendering engines.
+
+</details>
 
 <details>
 <summary><b>2.10.0</b></summary>
@@ -496,10 +519,33 @@ tcp_checks:
     host: 127.0.0.1
     port: 5432
 watched_processes: [gunicorn, redis-server]   # for hosts/containers without systemd
+tls_checks:
+  - name: shop-cert
+    host: shop.example.com        # port 443 by default
+    warn_days: 21                 # fail 21 days before expiry (default 14)
+dns_checks:
+  - hostname: shop.example.com
+    expect: [203.0.113.10]        # optional: these addresses must be in the answer
 ```
 
-A failing HTTP/TCP check is an `endpoint` breach (category `network`), a
-missing process a `process` breach (category `service`). They go through
+Try them before you rely on them - `--test-checks` runs everything once
+and prints a table, without recording an incident or sending anything:
+
+```bash
+$ hermes-ic watch --config watchdog.yaml --test-checks
+PASS  http    shop            84 ms  HTTP 200
+PASS  tcp     postgres         1 ms  connected
+FAIL  tls     shop-cert       41 ms  certificate expires in 9 day(s) (2026-12-16), warn_days=21
+PASS  dns     shop-dns         3 ms  resolves to 203.0.113.10
+PASS  process gunicorn               running
+
+4/5 check(s) passed.
+```
+
+A failing HTTP/TCP/DNS check is an `endpoint` breach (category `network`),
+an invalid or expiring certificate a `certificate` breach (also
+`network`, usually P2), and a missing process a `process` breach
+(category `service`). They go through
 the same pipeline as everything else - consecutive-breach requirement,
 Claude triage (which sees exactly which checks failed and why), reports,
 routing, quiet hours, P0 reminders - and `/metrics` exposes
@@ -517,6 +563,26 @@ held back and since when, and every incident is still in the reports, the
 index and the dashboard. `hermes_watchdog_notifications_suppressed_total{reason}`
 counts every held-back notification by why: `flapping`, `quiet_hours`,
 `routing` or `rate_limit`.
+
+For planned work, use a maintenance window instead of editing
+`quiet_hours`:
+
+```bash
+sudo hermes-ic maintenance start --minutes 45 --reason "db migration"
+sudo hermes-ic maintenance extend --minutes 15     # running long
+sudo hermes-ic maintenance status                  # exit 0 if active, 3 if not
+sudo hermes-ic maintenance end                     # done early
+```
+
+While a window is active, incidents are detected, triaged, reported and
+indexed as usual; only notifications and P0 reminders are held (counted as
+`reason="maintenance"`, and `hermes_watchdog_in_maintenance` is 1). Every
+window has an end time, at most a week out, so a forgotten window can't
+silence the watchdog indefinitely - and if a category is still breaching
+when it ends, you get one "still ongoing" notification, just like after
+quiet hours. Run it as the same user as the watchdog (`sudo` for the
+systemd service, `docker exec <container> hermes-ic maintenance ...` for
+Docker).
 
 Monitoring needs monitoring: if the watchdog process dies, nothing pages
 you. Point `heartbeat_url` (or `HERMES_HEARTBEAT_URL`, or
@@ -599,7 +665,8 @@ current incident's suppression state, `hermes_watchdog_incidents_total{severity=
 `hermes_watchdog_p0_escalations_open`, `hermes_watchdog_build_info{version="..."}`,
 `hermes_watchdog_notifications_suppressed_total{reason="..."}`, per-check
 `hermes_watchdog_check_up`/`hermes_watchdog_check_latency_seconds`,
-`hermes_watchdog_missing_processes_count`
+`hermes_watchdog_missing_processes_count`, `hermes_watchdog_cert_expiry_days{name}`,
+`hermes_watchdog_in_maintenance`
 and `hermes_watchdog_last_check_timestamp_seconds` - alert on
 `time() - hermes_watchdog_last_check_timestamp_seconds > 600` to find out
 when the watchdog itself has stopped. It binds to `127.0.0.1` by default
@@ -609,7 +676,8 @@ cannot be used to control the watchdog. Import
 into Grafana to get CPU/memory/disk gauges, a breach timeline, flapping /
 quiet-hours / open-P0 / watchdog-staleness stats, incidents per hour by
 severity, an up/down timeline and latency graph for every endpoint check,
-and suppressed notifications by reason, without building panels by hand.
+suppressed notifications by reason, TLS certificate days left, and
+maintenance status, without building panels by hand.
 
 ### Docker
 
@@ -745,11 +813,12 @@ graph LR
     MON --> BASE["🐍 baseline.py<br/>← time-of-day-aware thresholds"]
     MON --> FLAP["🐍 flapping.py<br/>← repeated-incident detection"]
     MON --> CLI["🐍 cli.py<br/>← the hermes-ic command"]
-    MON --> CHECKS["🐍 checks.py<br/>← HTTP / TCP / process checks"]
+    MON --> CHECKS["🐍 checks.py<br/>← HTTP / TCP / TLS / DNS / process checks"]
+    MON --> MAINT["🐍 maintenance.py<br/>← on-demand maintenance windows"]
 
     SCRIPTS --> INSTALL["🔧 install-watchdog.sh<br/>← one-command systemd install, dry-run by default"]
 
-    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 372 pytest cases"]
+    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 397 pytest cases"]
 
     DOCS --> SETUP["📄 SETUP.md"]
     DOCS --> WRITEUP["📄 WRITEUP.md"]
@@ -773,6 +842,7 @@ graph LR
     style FLAP fill:#1a4731,color:#fff
     style CLI fill:#1a4731,color:#fff
     style CHECKS fill:#1a4731,color:#fff
+    style MAINT fill:#1a4731,color:#fff
     style DEPLOY fill:#1e3a5f,color:#fff
     style INSTALL fill:#7b2d00,color:#fff
     style CIWORKFLOW fill:#2d2d2d,color:#fff
@@ -877,7 +947,7 @@ pip install pytest pytest-asyncio psutil
 # Fast sanity check, no dependencies beyond the stdlib + pyyaml
 python environments/incident_env.py --smoke-test
 
-# Run full test suite (372 tests: scenarios, reward function, skill file,
+# Run full test suite (397 tests: scenarios, reward function, skill file,
 # demo script, notifier incl. Teams MessageCard/Adaptive Card + PagerDuty +
 # retry/backoff + generic webhook w/ custom templates, watchdog dry-run/
 # resolve wiring/--validate-config/notification throttling/quiet hours +
@@ -886,7 +956,8 @@ python environments/incident_env.py --smoke-test
 # heartbeat, cgroup v1/v2 metrics, incident digest, the hermes-ic command,
 # HTTP/TCP/process checks against a real local server, notification rate
 # limiting, the dashboard's week panel (incl. a Node.js click test), the
-# Kubernetes manifest's Pod Security settings,
+# Kubernetes manifest's Pod Security settings, TLS checks against a real
+# local TLS server, DNS checks, --test-checks, maintenance windows,
 # Prometheus exporter incl.
 # counters/staleness/Grafana-dashboard consistency, incident
 # search + stats + prune/archive (SQLite/FTS + CSV/JSON export), adaptive

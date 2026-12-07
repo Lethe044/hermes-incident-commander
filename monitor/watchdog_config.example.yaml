@@ -94,6 +94,22 @@ model: "claude-sonnet-4-20250514"
 #     host: 127.0.0.1
 #     port: 5432
 
+# TLS certificates: fail when the certificate is invalid or expires within
+# warn_days (default 14) - a "certificate" breach. port defaults to 443;
+# ca_file trusts an internal CA; server_name overrides SNI.
+# tls_checks:
+#   - name: shop-cert
+#     host: shop.example.com
+#     warn_days: 21
+# DNS: the name must resolve, and include every address in expect (optional).
+# dns_checks:
+#   - name: shop-dns
+#     hostname: shop.example.com
+#     expect: [203.0.113.10]
+#
+# Try every configured check once, without recording anything:
+#   hermes-ic watch --config watchdog.yaml --test-checks
+
 # Optional: processes that must be running (matched by process name or the
 # basename of argv[0]) - for hosts and containers without systemd. A
 # missing one is a "process" breach (category "service").

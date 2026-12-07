@@ -67,9 +67,11 @@ review and merge quickly.
 
 Everything after the GitHub Release is automated:
 
-1. Bump `version` in `pyproject.toml` **and** `__version__` in
-   `monitor/__init__.py` (a test fails if they differ), and add a
-   `## [X.Y.Z]` entry to `CHANGELOG.md` (a test fails if it's missing).
+1. Bump `version` in `pyproject.toml`, `__version__` in
+   `monitor/__init__.py` and the image tag in
+   `deploy/kubernetes/hermes-watchdog.yaml` (tests fail if any of them
+   differ), and add a `## [X.Y.Z]` entry to `CHANGELOG.md` (a test fails
+   if it's missing).
 2. Push to `main` and wait for the **CI** and **Docker** workflows to be
    green.
 3. Publish a GitHub Release with tag `vX.Y.Z`. That triggers:
