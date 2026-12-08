@@ -3,7 +3,59 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.12.0] - Unreleased
+## [2.13.0] - Unreleased
+
+### Added
+- **Disk-full forecast** (`monitor/forecast.py`, stdlib only) -
+  `disk_forecast_hours` (0 = off) and `disk_forecast_window_hours`
+  (default 6): each poll records per-filesystem usage in
+  `disk_history.json` (pruned to two windows); a least-squares trend over
+  the window is extrapolated to 100%. A filesystem predicted to be full
+  within `disk_forecast_hours` is a new `disk_forecast` breach (category
+  `disk`, rule-based fallback P2). No forecast without at least 5 samples
+  spanning a quarter of the window (min. 20 min) and a positive slope.
+  The prediction appears in the triage prompt and report, and as
+  `hermes_watchdog_disk_full_in_hours{path}`. `--validate-config` warns if
+  the window can't hold enough polls.
+- **Multiple filesystems** - `extra_disk_paths` (paths, or
+  `{path, threshold}`); any filesystem over its threshold is a `disk`
+  breach; an unreadable path is reported as unavailable, never a breach.
+  `hermes_watchdog_disk_usage_percent{path}`; the triage prompt, report,
+  console line and fallback summary list every filesystem.
+- **Recovery tracking** - when a recorded breach recovers, a line goes to
+  `recoveries.jsonl` (dedup key, breach keys, category, when it started -
+  the first breach, not the latest - and duration), and
+  `hermes_watchdog_recoveries_total` is incremented.
+- **Recovery notifications** - `notify_on_recovery: true` sends
+  "✅ RECOVERED - <category>: back to normal after N min". Follows routing,
+  never PagerDuty, skipped during quiet hours / maintenance or when the
+  rate limit is reached.
+- **Time to recover in the digest** - "Recovered: N - median time to
+  recover X min, longest Y min (category)".
+- **`hermes-ic ack [TARGET] [--note ...]`** - lists open incidents (dedup
+  key, breach keys, since, acknowledged, P0 reminders), or acknowledges
+  one by dedup key, breach key or category: no more P0 reminders for it,
+  and a PagerDuty `acknowledge` event when PagerDuty is configured
+  (`Notifier.acknowledge_pagerduty_event()`). Ambiguous or unknown targets
+  are rejected. Cleared automatically on recovery. Unacknowledged P0
+  reminders now say how to acknowledge them.
+- **Runbook links** - `runbooks` (category or `default` -> URL/text),
+  added to alerts, P0 reminders and a `## Runbook` section in reports.
+- Grafana panels for extra filesystems, the disk-full forecast and
+  recoveries.
+- `tests/conftest.py` - an autouse fixture that points every module's
+  state files at a temporary directory for every test, so the suite can
+  never read or write a real `~/.hermes`.
+
+### Tests
+- 36 new tests: `TestDiskForecast` (10), `TestExtraDisks` (6),
+  `TestRecoveryTracking` (7), `TestAcknowledge` (7), `TestRunbooks` (5)
+  and `TestStateIsolation` (1). 433 tests total. Also run end to end
+  with the real CLI: a forced disk breach without an API key, `hermes-ic
+  ack` list/acknowledge, recovery with duration logged and the ack
+  cleared, the runbook in the report, and the digest's "Recovered" line.
+
+## [2.12.0] - Released
 
 ### Added
 - **TLS certificate checks** - `tls_checks` (`host`, `port?` 443,

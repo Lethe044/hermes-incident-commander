@@ -32,6 +32,14 @@ the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
   watchdog keeps its own maintenance state; an optional shared location
   (e.g. a mounted file or a ConfigMap) would let one command cover a whole
   fleet.
+- **Acknowledge from chat** - acknowledging a P0 straight from a Slack /
+  Discord / Teams button instead of `hermes-ic ack`. Needs signed inbound
+  webhooks, so it's grouped with the slash-command item above and won't be
+  built without a careful design.
+- **Inode usage** - most "disk full" outages that aren't about bytes are
+  about inodes; add an inode-percentage threshold alongside each
+  filesystem.
+
 ## Explicitly out of scope (for now)
 
 - Anything that would give the watchdog's model arbitrary shell access.

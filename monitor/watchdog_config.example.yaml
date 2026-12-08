@@ -121,3 +121,29 @@ model: "claude-sonnet-4-20250514"
 # the index always record everything.
 # max_notifications_per_hour: 20
 # rate_limit_exempt_severities: [P0]
+
+# Optional: more filesystems besides disk_path - a plain path uses
+# disk_threshold, or give each its own threshold.
+# extra_disk_paths:
+#   - /var
+#   - path: /data
+#     threshold: 80
+
+# Optional: disk-full forecast. Raises a "disk_forecast" breach when any
+# watched filesystem is predicted to be full within this many hours, from a
+# trend fitted over the last disk_forecast_window_hours of polls. It stays
+# silent until it has enough samples and the disk is actually growing.
+# disk_forecast_hours: 24
+# disk_forecast_window_hours: 6
+
+# Optional: a runbook link (or short instruction) per category, added to
+# alerts, P0 reminders and reports. "default" covers everything else.
+# runbooks:
+#   disk: https://wiki.example.com/runbooks/disk-full
+#   default: https://wiki.example.com/runbooks/on-call
+
+# Optional: send a "recovered after N min" message when a breach that became
+# an incident goes back to normal. Follows routing, never pages PagerDuty
+# (the PagerDuty incident is resolved either way), held in quiet hours and
+# maintenance windows.
+# notify_on_recovery: true

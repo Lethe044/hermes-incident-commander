@@ -373,6 +373,18 @@ class Notifier:
         }
         return self._post_json(PAGERDUTY_EVENTS_URL, payload)
 
+    def acknowledge_pagerduty_event(self, dedup_key: str) -> NotifyResult | None:
+        """Acknowledge a triggered PagerDuty incident by its dedup_key (stops
+        PagerDuty's own escalation without resolving it)."""
+        if not self.pagerduty_routing_key:
+            return None
+        payload = {
+            "routing_key": self.pagerduty_routing_key,
+            "event_action": "acknowledge",
+            "dedup_key": dedup_key,
+        }
+        return self._post_json(PAGERDUTY_EVENTS_URL, payload)
+
     # -- convenience templates (mirrors README notification templates) -
 
     def send_p0_alert(self, service: str, impact: str) -> list[NotifyResult]:

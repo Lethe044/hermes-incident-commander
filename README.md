@@ -16,7 +16,29 @@ no Hermes installation required.
 
 ---
 
-## What's New in 2.12.0
+## What's New in 2.13.0
+
+- 🔮 **Disk-full forecast** - "/var will be full in ~9 hours at the
+  current rate", before it crosses any threshold. A trend fitted over the
+  last few hours of polls raises a `disk_forecast` breach when a
+  filesystem is predicted to fill within `disk_forecast_hours`; it stays
+  silent until there's enough evidence and the disk is actually growing.
+  Exported as `hermes_watchdog_disk_full_in_hours`.
+- 💽 **Multiple filesystems** - `extra_disk_paths` watches `/var`,
+  `/data`, ... each with its own threshold.
+- ✅ **Recovery tracking** - every recovered incident is logged with how
+  long it lasted; `notify_on_recovery` sends "back to normal after 23 min";
+  the digest now reports median and longest time to recover.
+- 🙋 **`hermes-ic ack`** - list open incidents, or acknowledge one: stops
+  its P0 reminders and acknowledges it in PagerDuty. Cleared automatically
+  when the incident recovers.
+- 📖 **Runbook links** - `runbooks` adds a link per category to alerts,
+  P0 reminders and reports.
+- 🧪 The test suite now isolates every state file automatically, so
+  running it can never touch a real `~/.hermes`.
+
+<details>
+<summary><b>2.12.0</b></summary>
 
 - 🔐 **TLS certificate checks** - `tls_checks` completes a real TLS
   handshake (normal verification, SNI, optional internal CA) and raises a
@@ -35,6 +57,8 @@ no Hermes installation required.
   check once and get a PASS/FAIL table, without recording anything.
   Handy while writing a config, and in deploy pipelines (exit code 1 on
   any failure).
+
+</details>
 
 <details>
 <summary><b>2.11.0</b></summary>
@@ -364,7 +388,7 @@ python -m monitor.watchdog --config monitor/watchdog_config.yaml --auto-remediat
 python -m monitor.watchdog --metrics-port 9877
 
 # Installed from PyPI? Everything is also under one command:
-#   hermes-ic watch | db | digest | dashboard | notify-test | version
+#   hermes-ic watch | db | digest | dashboard | notify-test | maintenance | ack | version
 # (the older hermes-ic-watchdog / hermes-ic-search / ... scripts still work)
 hermes-ic version
 
@@ -564,6 +588,53 @@ index and the dashboard. `hermes_watchdog_notifications_suppressed_total{reason}
 counts every held-back notification by why: `flapping`, `quiet_hours`,
 `routing` or `rate_limit`.
 
+Disks rarely fill up all at once. Watch every filesystem that matters,
+and get warned while there's still time:
+
+```yaml
+extra_disk_paths:
+  - /var                      # uses disk_threshold
+  - path: /data
+    threshold: 80
+disk_forecast_hours: 24       # warn if any of them will be full within 24h
+disk_forecast_window_hours: 6 # ...based on the trend over the last 6h of polls
+```
+
+The forecast fits a straight line through the recent samples of each
+filesystem and extrapolates it to 100%. It says nothing until it has at
+least five samples covering a quarter of the window and usage is actually
+growing, so a flat, shrinking or one-off-spiky disk never triggers it.
+The prediction goes into Claude's triage prompt and the report ("/var
+88.0%, full in ~7.5h at the current rate") and to `/metrics` as
+`hermes_watchdog_disk_full_in_hours{path}`.
+
+When something you were paged for goes back to normal, the watchdog
+resolves the PagerDuty incident and logs the recovery with how long it
+lasted. Set `notify_on_recovery: true` to also get a "✅ RECOVERED - disk:
+back to normal after 23 min" message (routed like other alerts, never sent
+to PagerDuty, held during quiet hours and maintenance). The digest uses
+the same log for "Recovered: 4 - median time to recover 12 min, longest
+41 min (disk)".
+
+Seen the page and working on it? Acknowledge it so the P0 reminders stop:
+
+```bash
+$ hermes-ic ack
+hermes-ic-disk               disk               since 2026-12-07T23:45  not acknowledged, P0 reminders sent: 2
+$ hermes-ic ack disk --note "rotating /var/log/app"
+Acknowledged hermes-ic-disk - no more P0 reminders for it. PagerDuty incident acknowledged.
+```
+
+You can name an incident by its dedup key, breach key (`disk`) or category
+(`memory`); the acknowledgement is cleared automatically when it recovers.
+Add `runbooks` to put the right link in front of whoever gets paged:
+
+```yaml
+runbooks:
+  disk: https://wiki.example.com/runbooks/disk-full
+  default: https://wiki.example.com/runbooks/on-call
+```
+
 For planned work, use a maintenance window instead of editing
 `quiet_hours`:
 
@@ -576,7 +647,8 @@ sudo hermes-ic maintenance end                     # done early
 
 While a window is active, incidents are detected, triaged, reported and
 indexed as usual; only notifications and P0 reminders are held (counted as
-`reason="maintenance"`, and `hermes_watchdog_in_maintenance` is 1). Every
+`reason="maintenance"`, and `hermes_watchdog_in_maintenance`, `hermes_watchdog_disk_usage_percent{path}`,
+`hermes_watchdog_disk_full_in_hours{path}`, `hermes_watchdog_recoveries_total` is 1). Every
 window has an end time, at most a week out, so a forgotten window can't
 silence the watchdog indefinitely - and if a category is still breaching
 when it ends, you get one "still ongoing" notification, just like after
@@ -676,8 +748,9 @@ cannot be used to control the watchdog. Import
 into Grafana to get CPU/memory/disk gauges, a breach timeline, flapping /
 quiet-hours / open-P0 / watchdog-staleness stats, incidents per hour by
 severity, an up/down timeline and latency graph for every endpoint check,
-suppressed notifications by reason, TLS certificate days left, and
-maintenance status, without building panels by hand.
+suppressed notifications by reason, TLS certificate days left,
+maintenance status, every extra filesystem, the disk-full forecast and
+recoveries, without building panels by hand.
 
 ### Docker
 
@@ -815,10 +888,11 @@ graph LR
     MON --> CLI["🐍 cli.py<br/>← the hermes-ic command"]
     MON --> CHECKS["🐍 checks.py<br/>← HTTP / TCP / TLS / DNS / process checks"]
     MON --> MAINT["🐍 maintenance.py<br/>← on-demand maintenance windows"]
+    MON --> FCAST["🐍 forecast.py<br/>← disk-full forecast"]
 
     SCRIPTS --> INSTALL["🔧 install-watchdog.sh<br/>← one-command systemd install, dry-run by default"]
 
-    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 397 pytest cases"]
+    TESTS --> TEST_PY["🐍 test_incident_env.py + test_monitor.py<br/>← 433 pytest cases"]
 
     DOCS --> SETUP["📄 SETUP.md"]
     DOCS --> WRITEUP["📄 WRITEUP.md"]
@@ -843,6 +917,7 @@ graph LR
     style CLI fill:#1a4731,color:#fff
     style CHECKS fill:#1a4731,color:#fff
     style MAINT fill:#1a4731,color:#fff
+    style FCAST fill:#1a4731,color:#fff
     style DEPLOY fill:#1e3a5f,color:#fff
     style INSTALL fill:#7b2d00,color:#fff
     style CIWORKFLOW fill:#2d2d2d,color:#fff
@@ -947,7 +1022,7 @@ pip install pytest pytest-asyncio psutil
 # Fast sanity check, no dependencies beyond the stdlib + pyyaml
 python environments/incident_env.py --smoke-test
 
-# Run full test suite (397 tests: scenarios, reward function, skill file,
+# Run full test suite (433 tests: scenarios, reward function, skill file,
 # demo script, notifier incl. Teams MessageCard/Adaptive Card + PagerDuty +
 # retry/backoff + generic webhook w/ custom templates, watchdog dry-run/
 # resolve wiring/--validate-config/notification throttling/quiet hours +
@@ -957,7 +1032,9 @@ python environments/incident_env.py --smoke-test
 # HTTP/TCP/process checks against a real local server, notification rate
 # limiting, the dashboard's week panel (incl. a Node.js click test), the
 # Kubernetes manifest's Pod Security settings, TLS checks against a real
-# local TLS server, DNS checks, --test-checks, maintenance windows,
+# local TLS server, DNS checks, --test-checks, maintenance windows, the
+# disk-full forecast, extra filesystems, recovery tracking, hermes-ic ack,
+# runbooks,
 # Prometheus exporter incl.
 # counters/staleness/Grafana-dashboard consistency, incident
 # search + stats + prune/archive (SQLite/FTS + CSV/JSON export), adaptive

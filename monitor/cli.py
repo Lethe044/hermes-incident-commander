@@ -11,6 +11,7 @@ working unchanged:
     hermes-ic dashboard [dashboard options]   # = hermes-ic-dashboard
     hermes-ic notify-test                     # = hermes-ic-notify-test
     hermes-ic maintenance start|extend|status|end   # hold notifications during planned work
+    hermes-ic ack [TARGET] [--note ...]       # list / acknowledge open incidents
     hermes-ic version
 
 Each subcommand hands its remaining arguments to the existing module's own
@@ -34,6 +35,7 @@ commands:
   dashboard     generate the offline HTML dashboard
   notify-test   send a test message to every configured notification channel
   maintenance   hold notifications during planned work: start | extend | status | end
+  ack           list open incidents, or acknowledge one (stops P0 reminders, acks PagerDuty)
   version       print the version
 
 Run `hermes-ic <command> --help` for that command's options."""
@@ -66,6 +68,7 @@ COMMANDS: dict[str, Callable[[], None]] = {
     "dashboard": _dashboard,
     "notify-test": _notify_test,
     "maintenance": lambda: None,  # dispatched directly in main(), see below
+    "ack": lambda: None,          # dispatched directly in main(), see below
 }
 
 
@@ -85,10 +88,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if command == "digest":
         rest = ["--digest", *rest]
-    if command == "maintenance":
-        from monitor import maintenance
+    if command in ("maintenance", "ack"):
+        if command == "maintenance":
+            from monitor.maintenance import main as sub_main
+        else:
+            from monitor.watchdog import ack_main as sub_main
         try:
-            return maintenance.main(rest)
+            return sub_main(rest)
         except SystemExit as exc:  # argparse --help / usage errors
             code = exc.code
             return code if isinstance(code, int) else (0 if code is None else 1)

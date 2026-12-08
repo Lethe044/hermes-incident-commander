@@ -20,11 +20,12 @@ Modules:
     cli                  - the `hermes-ic` umbrella command.
     checks               - HTTP / TCP / TLS / DNS / process checks.
     maintenance          - on-demand maintenance windows.
+    forecast             - disk-full forecast from recent usage samples.
 """
 
 # Single source of truth for the runtime version string (`--version`, the
 # Prometheus build_info metric). Must match `version` in pyproject.toml -
 # tests/test_monitor.py::TestVersion enforces that.
-__version__ = "2.12.0"
+__version__ = "2.13.0"
 
-__all__ = ["__version__", "checks", "cli", "dashboard", "incident_db", "maintenance", "notifier", "prometheus_exporter", "watchdog"]
+__all__ = ["__version__", "checks", "cli", "dashboard", "forecast", "incident_db", "maintenance", "notifier", "prometheus_exporter", "watchdog"]

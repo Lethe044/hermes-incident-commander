@@ -419,6 +419,37 @@ def _window_rows(conn: sqlite3.Connection, start: datetime, end: datetime) -> li
     return rows
 
 
+def _recoveries_in_window(start: datetime, end: datetime) -> list[dict[str, Any]]:
+    """Recoveries logged by the watchdog (recoveries.jsonl, next to
+    history.jsonl) whose resolution falls inside [start, end). Missing or
+    malformed lines are skipped."""
+    path = INCIDENT_DIR / "recoveries.jsonl"
+    if not path.exists():
+        return []
+    rows = []
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        dt = _parse_ts(rec.get("timestamp", ""))
+        if dt is not None and start <= dt < end:
+            rows.append(rec)
+    return rows
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
 def compute_digest(
     days: int = 7, conn: sqlite3.Connection | None = None, now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -470,6 +501,18 @@ def compute_digest(
             for r in recent
         ],
     }
+    recoveries = _recoveries_in_window(start, end)
+    durations = [
+        (float(r["duration_minutes"]), r.get("category") or "unknown") for r in recoveries
+        if isinstance(r.get("duration_minutes"), (int, float)) and not isinstance(r.get("duration_minutes"), bool)
+    ]
+    longest = max(durations, key=lambda d: d[0]) if durations else None
+    result["recoveries"] = {
+        "count": len(recoveries),
+        "median_minutes": round(_median([d[0] for d in durations]), 1) if durations else None,
+        "longest_minutes": round(longest[0], 1) if longest else None,
+        "longest_category": longest[1] if longest else None,
+    }
     if own_conn:
         conn.close()
     return result
@@ -509,6 +552,17 @@ def format_digest(digest: dict[str, Any], fmt: str = "text") -> str:
     lines.append(f"{bullet}By severity: {sev}")
     lines.append(f"{bullet}By category: {cat}")
     lines.append(f"{bullet}Auto-remediated: {digest['auto_remediated']} of {digest['total']}")
+    rec = digest.get("recoveries") or {}
+    if rec.get("count"):
+        timing = ""
+        if rec.get("median_minutes") is not None:
+            def minutes(value: float) -> str:
+                return f"{value:.1f}" if value < 10 else f"{value:.0f}"
+            timing = (
+                f" - median time to recover {minutes(rec['median_minutes'])} min, "
+                f"longest {minutes(rec['longest_minutes'])} min ({rec['longest_category']})"
+            )
+        lines.append(f"{bullet}Recovered: {rec['count']}{timing}")
     if digest["busiest_hour"]:
         bh = digest["busiest_hour"]
         lines.append(f"{bullet}Busiest hour: {bh['hour_utc']:02d}:00 UTC ({bh['count']} incident(s))")

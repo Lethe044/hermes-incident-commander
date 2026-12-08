@@ -40,6 +40,10 @@ for pod in $(kubectl -n hermes-incident-commander get pods -l app.kubernetes.io/
 done
 ```
 
+The same goes for `hermes-ic ack` (acknowledging a P0 stops its reminders
+on that node's watchdog): `kubectl exec` into the pod that paged you, as
+shown in the alert's `Report:` line.
+
 ## Security
 
 The namespace enforces the Kubernetes

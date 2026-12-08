@@ -63,11 +63,12 @@ except ImportError:
     ANTHROPIC_AVAILABLE = False
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from monitor import __version__, maintenance
+from monitor import __version__, forecast, maintenance
 from monitor import checks as endpoint_checks
 from monitor.notifier import CHANNELS, Notifier
 from monitor.prometheus_exporter import (
     record_incident,
+    record_recovery,
     record_suppressed_notification,
     set_in_maintenance,
     set_open_p0_escalations,
@@ -81,6 +82,9 @@ OPEN_INCIDENTS_FILE = INCIDENT_DIR / "open_pagerduty_incidents.json"
 PENDING_QUIET_FILE = INCIDENT_DIR / "pending_quiet_notifications.json"
 ESCALATION_FILE = INCIDENT_DIR / "p0_escalations.json"
 NOTIFY_RATE_FILE = INCIDENT_DIR / "notification_rate.json"
+OPEN_SINCE_FILE = INCIDENT_DIR / "open_since.json"
+RECOVERIES_LOG = INCIDENT_DIR / "recoveries.jsonl"
+ACKS_FILE = INCIDENT_DIR / "acks.json"
 
 DEFAULT_MODEL = "claude-sonnet-4-20250514"
 
@@ -168,6 +172,23 @@ class WatchdogConfig:
     # Reports and the index are never affected. See _rate_limit_allows().
     max_notifications_per_hour: int = 0
     rate_limit_exempt_severities: list[str] = field(default_factory=lambda: ["P0"])
+    # More filesystems to watch besides disk_path: "/var" (uses
+    # disk_threshold) or {path: /data, threshold: 80}. Any of them over its
+    # threshold is a "disk" breach.
+    extra_disk_paths: list[Any] = field(default_factory=list)
+    # Disk-full forecast (monitor/forecast.py): a "disk_forecast" breach
+    # when a watched filesystem is predicted to be full within this many
+    # hours, from a trend fitted over the last disk_forecast_window_hours.
+    # 0 disables it.
+    disk_forecast_hours: float = 0
+    disk_forecast_window_hours: float = 6
+    # Category -> runbook URL or short instruction, added to alerts, P0
+    # reminders and reports. A "default" entry covers every other category.
+    runbooks: dict[str, str] = field(default_factory=dict)
+    # Send a "recovered after N min" notification when a breach that was
+    # recorded as an incident goes back to normal (PagerDuty incidents are
+    # resolved either way). Held during quiet hours and maintenance.
+    notify_on_recovery: bool = False
 
     @classmethod
     def from_file(cls, path: str) -> WatchdogConfig:
@@ -318,6 +339,7 @@ def validate_config(path: str) -> tuple[list[str], list[str]]:
             f"'rate_limit_exempt_severities' must be a list drawn from {list(_ROUTING_SEVERITIES)}, "
             f"got {cfg.rate_limit_exempt_severities!r}"
         )
+    _validate_disks_and_extras(cfg, errors, warnings)
     endpoint_checks.validate_checks(
         cfg.http_checks, cfg.tcp_checks, cfg.watched_processes, errors, warnings,
         tls_checks=cfg.tls_checks, dns_checks=cfg.dns_checks,
@@ -427,6 +449,91 @@ def _validate_routing(rules: Any, errors: list[str], warnings: list[str]) -> Non
             )
         elif not severities and not categories:
             catch_all_at = i
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def normalize_extra_disks(cfg: WatchdogConfig) -> list[dict[str, Any]]:
+    """extra_disk_paths as [{"path", "threshold"}], skipping malformed
+    entries and anything equal to disk_path."""
+    out: list[dict[str, Any]] = []
+    seen = {cfg.disk_path}
+    for entry in cfg.extra_disk_paths if isinstance(cfg.extra_disk_paths, list) else []:
+        if isinstance(entry, str):
+            path, threshold = entry, cfg.disk_threshold
+        elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            path = entry["path"]
+            threshold = entry["threshold"] if _is_number(entry.get("threshold")) else cfg.disk_threshold
+        else:
+            continue
+        if path and path not in seen:
+            seen.add(path)
+            out.append({"path": path, "threshold": float(threshold)})
+    return out
+
+
+def _validate_disks_and_extras(cfg: WatchdogConfig, errors: list[str], warnings: list[str]) -> None:
+    if not isinstance(cfg.extra_disk_paths, list):
+        errors.append("'extra_disk_paths' must be a list of paths or {path, threshold?} entries")
+    else:
+        for i, entry in enumerate(cfg.extra_disk_paths):
+            label = f"extra_disk_paths[{i}]"
+            path = entry if isinstance(entry, str) else (entry.get("path") if isinstance(entry, dict) else None)
+            if not isinstance(path, str) or not path:
+                errors.append(f"'{label}' must be a path or a mapping with a 'path' key")
+                continue
+            if isinstance(entry, dict):
+                threshold = entry.get("threshold")
+                if threshold is not None and (not _is_number(threshold) or not 0 < threshold <= 100):
+                    errors.append(f"'{label}.threshold' must be a number between 0 and 100, got {threshold!r}")
+                for key in entry:
+                    if key not in {"path", "threshold"}:
+                        warnings.append(f"'{label}' has unknown key '{key}' (typo?) - it will be ignored")
+            if path == cfg.disk_path:
+                warnings.append(f"'{label}' ({path}) is the same as 'disk_path' - it is only checked once")
+            elif not os.path.exists(path):
+                warnings.append(f"'{label}' ({path}) does not exist on this host")
+
+    for name in ("disk_forecast_hours", "disk_forecast_window_hours"):
+        value = getattr(cfg, name)
+        if not _is_number(value) or value < 0 or (name == "disk_forecast_window_hours" and value == 0):
+            errors.append(f"'{name}' must be a positive number{' or 0' if name == 'disk_forecast_hours' else ''}, "
+                          f"got {value!r}")
+    if _is_number(cfg.disk_forecast_hours) and cfg.disk_forecast_hours > 0 \
+            and _is_number(cfg.disk_forecast_window_hours) and _is_number(cfg.poll_interval_seconds) \
+            and cfg.disk_forecast_window_hours * 3600 < cfg.poll_interval_seconds * forecast.MIN_SAMPLES:
+        warnings.append(
+            f"'disk_forecast_window_hours' ({cfg.disk_forecast_window_hours}h) holds fewer than "
+            f"{forecast.MIN_SAMPLES} polls at poll_interval_seconds={cfg.poll_interval_seconds} - "
+            "the forecast will never have enough samples"
+        )
+
+    if not isinstance(cfg.runbooks, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in cfg.runbooks.items()
+    ):
+        errors.append("'runbooks' must map category names to a runbook URL or text")
+    else:
+        for key in cfg.runbooks:
+            if _normalize_category(key) not in _ROUTING_CATEGORIES and key != "default":
+                warnings.append(
+                    f"'runbooks' key '{key}' is not a category the watchdog produces "
+                    f"({list(_ROUTING_CATEGORIES)} or 'default') - it will never be used"
+                )
+    if not isinstance(cfg.notify_on_recovery, bool):
+        errors.append(f"'notify_on_recovery' must be true or false, got {cfg.notify_on_recovery!r}")
+
+
+def runbook_for(cfg: WatchdogConfig, category: str) -> str:
+    """The runbook configured for a category (or "default"), or ""."""
+    runbooks = cfg.runbooks if isinstance(cfg.runbooks, dict) else {}
+    wanted = _normalize_category(category)
+    for key, value in runbooks.items():
+        if isinstance(key, str) and _normalize_category(key) == wanted and isinstance(value, str):
+            return value
+    value = runbooks.get("default")
+    return value if isinstance(value, str) else ""
 
 
 def route_channels(cfg: WatchdogConfig, severity: str, category: str) -> list[str] | None:
@@ -558,6 +665,10 @@ class Metrics:
     failed_checks: list[str] = field(default_factory=list)
     missing_processes: list[str] = field(default_factory=list)
     check_results: list[dict[str, Any]] = field(default_factory=list)
+    # [{"path", "percent", "threshold"}] for extra_disk_paths, and
+    # {path: hours until full or None} when the forecast is enabled.
+    extra_disks: list[dict[str, Any]] = field(default_factory=list)
+    disk_forecasts: dict[str, Any] = field(default_factory=dict)
 
     def breaches(self, cfg: WatchdogConfig) -> dict[str, bool]:
         cpu_threshold = cfg.cpu_threshold
@@ -579,12 +690,30 @@ class Metrics:
         return {
             "cpu": self.cpu_percent >= cpu_threshold,
             "mem": self.mem_percent >= mem_threshold,
-            "disk": self.disk_percent >= disk_threshold,
+            "disk": self.disk_percent >= disk_threshold
+            or any(d["percent"] >= d["threshold"] for d in self.extra_disks if d.get("percent") is not None),
             "service": bool(self.failed_services),
             "endpoint": self._endpoint_breached(),
             "process": bool(self.missing_processes),
             "certificate": any(not r.get("ok") and r.get("type") == "tls" for r in self.check_results),
+            "disk_forecast": _is_number(cfg.disk_forecast_hours) and cfg.disk_forecast_hours > 0 and any(
+                _is_number(h) and h <= cfg.disk_forecast_hours for h in self.disk_forecasts.values()
+            ),
         }
+
+    def disk_summary(self, cfg: WatchdogConfig) -> str:
+        """One line per watched filesystem, with the forecast if known."""
+        rows = [(cfg.disk_path, self.disk_percent, cfg.disk_threshold)]
+        rows += [(d["path"], d.get("percent"), d["threshold"]) for d in self.extra_disks]
+        parts = []
+        for path, percent, threshold in rows:
+            text = f"{path} {percent:.1f}% (threshold {threshold:.0f}%)" if percent is not None \
+                else f"{path} unavailable"
+            hours = self.disk_forecasts.get(path)
+            if _is_number(hours):
+                text += f", full in ~{hours:.1f}h at the current rate"
+            parts.append(text)
+        return "; ".join(parts)
 
     def _endpoint_breached(self) -> bool:
         if not self.check_results:
@@ -720,6 +849,22 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
         cpu = psutil.cpu_percent(interval=1)
         mem = psutil.virtual_memory().percent
     disk = psutil.disk_usage(cfg.disk_path).percent
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    extra_disks: list[dict[str, Any]] = []
+    for entry in normalize_extra_disks(cfg):
+        try:
+            percent: float | None = psutil.disk_usage(entry["path"]).percent
+        except (OSError, ValueError):
+            percent = None  # unmounted / missing - reported, never a breach
+        extra_disks.append({**entry, "percent": percent})
+
+    disk_forecasts: dict[str, Any] = {}
+    if _is_number(cfg.disk_forecast_hours) and cfg.disk_forecast_hours > 0:
+        usage = {cfg.disk_path: disk}
+        usage.update({d["path"]: d["percent"] for d in extra_disks if d["percent"] is not None})
+        window = cfg.disk_forecast_window_hours if _is_number(cfg.disk_forecast_window_hours) else 6
+        disk_forecasts = forecast.forecast(usage, timestamp, window)
 
     failed: list[str] = []
     if cfg.watched_services:
@@ -746,7 +891,7 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
         print(f"  !! process checks failed to run: {exc}")
 
     return Metrics(
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        timestamp=timestamp,
         cpu_percent=cpu,
         mem_percent=mem,
         disk_percent=disk,
@@ -754,6 +899,8 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
         failed_checks=[f"{r['name']} ({r['detail']})" for r in check_results if not r["ok"]],
         missing_processes=missing,
         check_results=check_results,
+        extra_disks=extra_disks,
+        disk_forecasts=disk_forecasts,
     )
 
 
@@ -848,7 +995,7 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
         f"Metrics snapshot at {metrics.timestamp}:\n"
         f"- CPU usage: {metrics.cpu_percent:.1f}% (threshold {cfg.cpu_threshold:.0f}%)\n"
         f"- Memory usage: {metrics.mem_percent:.1f}% (threshold {cfg.mem_threshold:.0f}%)\n"
-        f"- Disk usage ({cfg.disk_path}): {metrics.disk_percent:.1f}% (threshold {cfg.disk_threshold:.0f}%)\n"
+        f"- Disk usage: {metrics.disk_summary(cfg)}\n"
         f"- Failed systemd services: {metrics.failed_services or 'none'}\n"
         f"- Failed HTTP/TCP/TLS/DNS checks: {metrics.failed_checks or 'none'} "
         f"(use category \"network\" if these are the main problem; an expiring or invalid TLS "
@@ -891,9 +1038,10 @@ def triage_with_claude(metrics: Metrics, breaches: dict[str, bool], cfg: Watchdo
 
 _CATEGORY_BY_BREACH_KEY = {
     "service": "service", "process": "service", "endpoint": "network", "certificate": "network",
+    "disk_forecast": "disk",
     "disk": "disk", "mem": "memory", "cpu": "cpu",
 }
-_FALLBACK_BREACH_ORDER = ("service", "process", "endpoint", "certificate", "disk", "mem", "cpu")
+_FALLBACK_BREACH_ORDER = ("service", "process", "endpoint", "certificate", "disk", "disk_forecast", "mem", "cpu")
 
 
 def fallback_diagnosis(metrics: Metrics, breaches: dict[str, bool], reason: str) -> dict[str, Any]:
@@ -1031,34 +1179,145 @@ def _save_open_incidents(open_incidents: dict[str, str]) -> None:
     OPEN_INCIDENTS_FILE.write_text(json.dumps(open_incidents))
 
 
+def _load_json_dict(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_json_dict(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
 def _resolve_recovered_breaches(
-    breaches: dict[str, bool], notifier: Notifier, quiet: bool = False
+    breaches: dict[str, bool],
+    notifier: Notifier,
+    quiet: bool = False,
+    timestamp: str | None = None,
+    cfg: WatchdogConfig | None = None,
 ) -> dict[str, str]:
     """Compares current breaches against the persisted open-incidents file
-    and resolves any PagerDuty incident whose breach has recovered. Returns
-    the (possibly updated) open-incidents mapping."""
+    and resolves any PagerDuty incident whose breach has recovered. Each
+    recovery is also logged to recoveries.jsonl (with how long the breach
+    lasted, when known) for the digest's time-to-recover figures, and -
+    with `notify_on_recovery` - announced. Returns the (possibly updated)
+    open-incidents mapping."""
     open_incidents = _load_open_incidents()
-    changed = False
+    recovered: dict[str, list[str]] = {}
     for key, is_breached in breaches.items():
         if not is_breached and key in open_incidents:
             dedup_key = open_incidents.pop(key)
-            changed = True
+            recovered.setdefault(dedup_key, []).append(key)
             if notifier.pagerduty_routing_key:
                 notifier.resolve_pagerduty_event(dedup_key)
                 if not quiet:
                     print(f"  -> PagerDuty incident resolved: {dedup_key}")
-    if changed:
+    if recovered:
         _save_open_incidents(open_incidents)
+        try:
+            _record_recoveries(recovered, open_incidents, notifier, timestamp, cfg, quiet)
+        except Exception as exc:  # noqa: BLE001 - recovery bookkeeping must never stop monitoring
+            if not quiet:
+                print(f"  !! could not record recovery ({exc}) - monitoring continues")
     return open_incidents
 
 
-def _record_open_incident(breached_keys: list[str], open_incidents: dict[str, str]) -> str:
+def _record_recoveries(
+    recovered: dict[str, list[str]],
+    open_incidents: dict[str, str],
+    notifier: Notifier,
+    timestamp: str | None,
+    cfg: WatchdogConfig | None,
+    quiet: bool,
+) -> None:
+    open_since = _load_json_dict(OPEN_SINCE_FILE)
+    acks = _load_json_dict(ACKS_FILE)
+    resolved_at = timestamp or datetime.now(timezone.utc).isoformat()
+    end = _parse_iso(resolved_at)
+    still_open = set(open_incidents.values())
+
+    with open(RECOVERIES_LOG, "a") as log:
+        for dedup_key, keys in recovered.items():
+            starts = [_parse_iso(open_since.pop(k, "")) for k in keys]
+            starts = [t for t in starts if t is not None]
+            opened = min(starts) if starts else None
+            duration = round((end - opened).total_seconds() / 60, 1) if opened and end else None
+            category = _CATEGORY_BY_BREACH_KEY.get(keys[0], keys[0])
+            log.write(json.dumps({
+                "timestamp": resolved_at,
+                "dedup_key": dedup_key,
+                "keys": sorted(keys),
+                "category": category,
+                "opened_at": opened.isoformat() if opened else None,
+                "duration_minutes": duration,
+            }) + "\n")
+            record_recovery()
+            if dedup_key not in still_open:
+                acks.pop(dedup_key, None)
+            if cfg is not None and cfg.notify_on_recovery is True:
+                _notify_recovery(cfg, notifier, category, keys, opened, duration, resolved_at, quiet)
+
+    _save_json_dict(OPEN_SINCE_FILE, open_since)
+    _save_json_dict(ACKS_FILE, acks)
+
+
+def _notify_recovery(
+    cfg: WatchdogConfig,
+    notifier: Notifier,
+    category: str,
+    keys: list[str],
+    opened: datetime | None,
+    duration: float | None,
+    resolved_at: str,
+    quiet: bool,
+) -> None:
+    """The optional "back to normal" message. Never pages PagerDuty (the
+    PagerDuty incident is resolved separately), follows routing, and is
+    skipped - not queued - during quiet hours, maintenance, or when the
+    rate limit is reached."""
+    if not notifier.configured:
+        return
+    if in_quiet_hours(resolved_at, cfg.quiet_hours) or _maintenance_at(resolved_at) is not None:
+        return
+    routed = route_channels(cfg, "P3", category)
+    channels = [c for c in (routed if routed is not None else list(CHANNELS)) if c != "pagerduty"]
+    if not channels:
+        return
+    allowed, _ = _rate_limit_allows(cfg, "P3", resolved_at)
+    if not allowed:
+        record_suppressed_notification("rate_limit")
+        return
+    lasted = f" after {duration:.0f} min" if duration is not None else ""
+    since = f" (since {opened.isoformat()})" if opened else ""
+    detail = f"{', '.join(sorted(keys))} back to normal{lasted}{since}."
+    notifier.send(detail, title=f"✅ RECOVERED - {category}", channels=channels)
+    if not quiet:
+        print(f"  -> Recovery notification sent: {category}{lasted}")
+
+
+def _record_open_incident(
+    breached_keys: list[str], open_incidents: dict[str, str], timestamp: str | None = None,
+) -> str:
     """Registers a new PagerDuty dedup_key for the given breach keys and
-    persists it. Returns the dedup_key to pass to notifier.send_alert()."""
+    persists it (plus when each key started, for time-to-recover). Returns
+    the dedup_key to pass to notifier.send_alert()."""
     dedup_key = "hermes-ic-" + "-".join(sorted(breached_keys))
     for key in breached_keys:
         open_incidents[key] = dedup_key
     _save_open_incidents(open_incidents)
+    if timestamp:
+        try:
+            open_since = _load_json_dict(OPEN_SINCE_FILE)
+            for key in breached_keys:
+                open_since.setdefault(key, timestamp)
+            _save_json_dict(OPEN_SINCE_FILE, open_since)
+        except OSError:  # best effort: only time-to-recover depends on it
+            pass
     return dedup_key
 
 
@@ -1192,6 +1451,7 @@ def check_p0_escalations(
 
     now = _parse_iso(metrics.timestamp)
     changed = False
+    acks = _load_json_dict(ACKS_FILE)
 
     for dedup_key in list(state):
         entry = state[dedup_key]
@@ -1217,6 +1477,8 @@ def check_p0_escalations(
             continue
 
         category = entry.get("category", "incident")
+        if dedup_key in acks:
+            continue  # acknowledged with `hermes-ic ack` - no more reminders
         channels = route_channels(cfg, "P0", category)
         if channels == []:
             continue
@@ -1237,6 +1499,8 @@ def check_p0_escalations(
                 f"(first seen {entry.get('first_seen', 'unknown')}).\n"
                 f"Breached: {', '.join(keys)}\n"
                 f"Report: {entry.get('report', 'n/a')}"
+                + (f"\nRunbook: {runbook_for(cfg, category)}" if runbook_for(cfg, category) else "")
+                + "\nAcknowledge with `hermes-ic ack " + dedup_key + "` to stop these reminders."
             ),
             dedup_key=dedup_key,
             channels=channels,
@@ -1389,6 +1653,10 @@ def write_incident(
     else:
         body += "\n\n## Auto-Remediation Performed\nNone (observe-only mode, or nothing matched the allow-list)."
 
+    runbook = runbook_for(cfg, category) if cfg is not None else ""
+    if runbook:
+        body += f"\n\n## Runbook\n{runbook}"
+
     report_path.write_text(body + "\n")
 
     if flap_info["is_flapping"]:
@@ -1479,7 +1747,7 @@ def handle_incident(
                 print(f"  {action}")
         return report_path
 
-    dedup_key = _record_open_incident(alert_keys, open_incidents)
+    dedup_key = _record_open_incident(alert_keys, open_incidents, metrics.timestamp)
 
     # Two independent reasons to still write the report and index the
     # incident, but not send an outbound notification: (1) a category that
@@ -1556,6 +1824,9 @@ def handle_incident(
                 f"Ongoing since {since} (suppressed during quiet hours / maintenance - "
                 f"this is the first notification now that the window has closed).\n"
             ) + detail
+        runbook = runbook_for(cfg, category)
+        if runbook:
+            detail += f"\nRunbook: {runbook}"
         detail = rate_note + detail
         notifier.send_alert(
             severity=severity,
@@ -1587,13 +1858,15 @@ def run_once(cfg: WatchdogConfig, notifier: Notifier, quiet: bool = False, dry_r
     _maybe_update_baseline(cfg, metrics)
     _maintenance_at(metrics.timestamp)
 
-    open_incidents = _resolve_recovered_breaches(breaches, notifier, quiet=quiet)
+    open_incidents = _resolve_recovered_breaches(breaches, notifier, quiet=quiet, timestamp=metrics.timestamp, cfg=cfg)
 
     if not quiet:
         print(
             f"[{metrics.timestamp}] cpu={metrics.cpu_percent:.1f}% "
             f"mem={metrics.mem_percent:.1f}% disk={metrics.disk_percent:.1f}% "
             f"failed_services={metrics.failed_services or 'none'} "
+            + "".join(f"disk[{d['path']}]={d['percent']:.1f}% " for d in metrics.extra_disks
+                      if d.get("percent") is not None)
             + (f"failed_checks={metrics.failed_checks} " if metrics.failed_checks else "")
             + (f"missing_processes={metrics.missing_processes} " if metrics.missing_processes else "")
             + f"breach={breached_any}"
@@ -1638,7 +1911,7 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
             f"failed_services={metrics.failed_services or 'none'}"
         )
 
-        open_incidents = _resolve_recovered_breaches(breaches, notifier)
+        open_incidents = _resolve_recovered_breaches(breaches, notifier, timestamp=metrics.timestamp, cfg=cfg)
 
         fired_keys: list[str] = []
         for key, is_breached in breaches.items():
@@ -1677,6 +1950,111 @@ def watch_forever(cfg: WatchdogConfig, notifier: Notifier, max_iterations: int |
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# `hermes-ic ack` - acknowledge an open incident
+# ---------------------------------------------------------------------------
+
+def list_open_incidents() -> list[dict[str, Any]]:
+    """Every open incident (grouped by dedup_key) with its breach keys,
+    when it started, whether it's a tracked P0, and whether it has been
+    acknowledged."""
+    open_incidents = _load_open_incidents()
+    open_since = _load_json_dict(OPEN_SINCE_FILE)
+    acks = _load_json_dict(ACKS_FILE)
+    escalations = _load_escalations()
+    grouped: dict[str, list[str]] = {}
+    for key, dedup_key in open_incidents.items():
+        grouped.setdefault(dedup_key, []).append(key)
+    for dedup_key in escalations:
+        grouped.setdefault(dedup_key, list(escalations[dedup_key].get("keys", [])))
+    rows = []
+    for dedup_key, keys in sorted(grouped.items()):
+        starts = [t for t in (open_since.get(k) for k in keys) if t]
+        esc = escalations.get(dedup_key, {})
+        rows.append({
+            "dedup_key": dedup_key,
+            "keys": sorted(keys),
+            "category": _CATEGORY_BY_BREACH_KEY.get(min(keys), min(keys)) if keys else "unknown",
+            "since": min(starts) if starts else esc.get("first_seen"),
+            "p0": bool(esc),
+            "reminders": esc.get("reminders", 0),
+            "acknowledged": acks.get(dedup_key),
+        })
+    return rows
+
+
+def acknowledge(target: str, note: str = "", notifier: Notifier | None = None) -> dict[str, Any]:
+    """Acknowledges the open incident matching `target` - its dedup_key
+    (e.g. hermes-ic-cpu), a breach key (cpu, disk, endpoint ...) or a
+    category (memory, network ...). Stops P0 reminders for it and, when
+    PagerDuty is configured, acknowledges the PagerDuty incident too. The
+    acknowledgement is cleared automatically when the incident recovers.
+    Raises ValueError if nothing (or more than one incident) matches."""
+    rows = list_open_incidents()
+    wanted = target.strip()
+    matches = [r for r in rows if wanted == r["dedup_key"] or wanted in r["keys"]]
+    if not matches:
+        matches = [r for r in rows if _normalize_category(wanted) == _normalize_category(r["category"])]
+    if not matches:
+        raise ValueError(f"no open incident matches '{target}' - run `hermes-ic ack` to list them")
+    if len(matches) > 1:
+        raise ValueError(
+            f"'{target}' matches several open incidents ({', '.join(r['dedup_key'] for r in matches)}) - "
+            "pass the exact dedup key"
+        )
+    dedup_key = matches[0]["dedup_key"]
+    record = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "by": _current_user(),
+        "note": note,
+    }
+    acks = _load_json_dict(ACKS_FILE)
+    acks[dedup_key] = record
+    _save_json_dict(ACKS_FILE, acks)
+    pd = notifier.acknowledge_pagerduty_event(dedup_key) if notifier is not None else None
+    return {"dedup_key": dedup_key, **record, "pagerduty": (pd.ok if pd is not None else None)}
+
+
+def _current_user() -> str:
+    try:
+        import getpass
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - purely informational
+        return "unknown"
+
+
+def ack_main(argv: list[str] | None = None) -> int:
+    """`hermes-ic ack` (list open incidents) / `hermes-ic ack TARGET [--note ...]`."""
+    parser = argparse.ArgumentParser(
+        prog="hermes-ic ack",
+        description="List open incidents, or acknowledge one: stops its P0 reminders and acknowledges "
+                    "it in PagerDuty. Cleared automatically when the incident recovers.",
+    )
+    parser.add_argument("target", nargs="?", help="dedup key (hermes-ic-cpu), breach key (cpu) or category")
+    parser.add_argument("--note", default="", help="why / who is on it - stored with the acknowledgement")
+    args = parser.parse_args(argv)
+
+    if not args.target:
+        rows = list_open_incidents()
+        if not rows:
+            print("No open incidents.")
+            return 0
+        for r in rows:
+            ack = r["acknowledged"]
+            state = f"ACKED by {ack.get('by', '?')} at {ack.get('at', '?')[:16]}" if ack else "not acknowledged"
+            p0 = f", P0 reminders sent: {r['reminders']}" if r["p0"] else ""
+            print(f"{r['dedup_key']:<28} {','.join(r['keys']):<18} since {(r['since'] or '?')[:16]}  {state}{p0}")
+        return 0
+    try:
+        result = acknowledge(args.target, args.note, Notifier())
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    pd = {True: " PagerDuty incident acknowledged.", False: " PagerDuty acknowledge FAILED.", None: ""}
+    print(f"Acknowledged {result['dedup_key']} - no more P0 reminders for it.{pd[result['pagerduty']]}")
+    return 0 if result["pagerduty"] is not False else 1
+
 
 def print_check_results(cfg: WatchdogConfig) -> int:
     """`--test-checks`: runs every configured check once and prints a

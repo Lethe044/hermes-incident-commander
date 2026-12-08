@@ -105,6 +105,17 @@ And in 2.11.0:
   are written by a CLI that must run as the watchdog's own user, so anyone
   who can start one could already edit the watchdog's config. A malformed
   or unreadable maintenance file counts as "no window".
+- **2.13.0 additions are read-only or notification-only.** The disk
+  forecast only reads disk usage and writes its own sample file
+  (`disk_history.json`); `extra_disk_paths` only calls `statvfs` on the
+  paths you list; recovery tracking only writes `open_since.json` and
+  `recoveries.jsonl`; `notify_on_recovery` never pages PagerDuty and is
+  held in quiet hours and maintenance; runbook text is copied verbatim
+  into alerts (don't put secrets in it). `hermes-ic ack` can only stop P0
+  *reminders* and send a PagerDuty `acknowledge` event - it cannot resolve
+  an incident, suppress detection or affect remediation - and, like
+  maintenance windows, it writes to the watchdog's own state directory, so
+  it needs the watchdog user's permissions.
 - **The Kubernetes DaemonSet** (`deploy/kubernetes/`) runs in a namespace
   that enforces the `restricted` Pod Security Standard and complies with
   it: non-root, read-only root filesystem, no privilege escalation, all

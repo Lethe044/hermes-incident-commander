@@ -38,6 +38,7 @@ _SUPPRESSION_REASONS = ("flapping", "quiet_hours", "maintenance", "routing", "ra
 _suppressed_counts: dict[str, int] = {r: 0 for r in _SUPPRESSION_REASONS}
 _open_p0_escalations = 0
 _in_maintenance = False
+_recoveries_total = 0
 
 
 def _label(value: Any) -> str:
@@ -91,6 +92,14 @@ def record_suppressed_notification(reason: str) -> None:
         _suppressed_counts[key] = _suppressed_counts.get(key, 0) + 1
 
 
+def record_recovery() -> None:
+    """Increments hermes_watchdog_recoveries_total (a recorded incident's
+    breach went back to normal)."""
+    global _recoveries_total
+    with _lock:
+        _recoveries_total += 1
+
+
 def set_in_maintenance(active: bool) -> None:
     """Publishes hermes_watchdog_in_maintenance (see monitor/maintenance.py)."""
     global _in_maintenance
@@ -108,9 +117,10 @@ def set_open_p0_escalations(count: int) -> None:
 
 def reset_counters() -> None:
     """Resets the in-process counters. Only meant for tests."""
-    global _open_p0_escalations, _in_maintenance
+    global _open_p0_escalations, _in_maintenance, _recoveries_total
     with _lock:
         _in_maintenance = False
+        _recoveries_total = 0
         _incident_counts.clear()
         _incident_counts.update({sev: 0 for sev in _SEVERITIES})
         _suppressed_counts.clear()
@@ -131,6 +141,7 @@ def render_prometheus_text() -> str:
         suppressed_counts = dict(_suppressed_counts)
         open_p0 = _open_p0_escalations
         in_maintenance = _in_maintenance
+        recoveries_total = _recoveries_total
 
     if metrics is None:
         return "# Hermes Incident Commander watchdog has not completed a check yet\n"
@@ -177,6 +188,25 @@ def render_prometheus_text() -> str:
                     f'hermes_watchdog_check_latency_seconds{{name="{_label(r["name"])}",'
                     f'type="{_label(r["type"])}"}} {r["latency_seconds"]}'
                 )
+    extra_disks = getattr(metrics, "extra_disks", None) or []
+    if extra_disks:
+        lines.extend([
+            "# HELP hermes_watchdog_disk_usage_percent Usage of each extra_disk_paths filesystem",
+            "# TYPE hermes_watchdog_disk_usage_percent gauge",
+        ])
+        for d in extra_disks:
+            if d.get("percent") is not None:
+                lines.append(f'hermes_watchdog_disk_usage_percent{{path="{_label(d["path"])}"}} {d["percent"]}')
+    forecasts = {k: v for k, v in (getattr(metrics, "disk_forecasts", None) or {}).items()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if forecasts:
+        lines.extend([
+            "# HELP hermes_watchdog_disk_full_in_hours Forecast hours until a filesystem is full (only while growing)",
+            "# TYPE hermes_watchdog_disk_full_in_hours gauge",
+        ])
+        for path in sorted(forecasts):
+            lines.append(f'hermes_watchdog_disk_full_in_hours{{path="{_label(path)}"}} {forecasts[path]}')
+
     tls_results = [r for r in check_results if r.get("type") == "tls" and r.get("expires_in_days") is not None]
     if tls_results:
         lines.extend([
@@ -192,6 +222,9 @@ def render_prometheus_text() -> str:
         "# HELP hermes_watchdog_in_quiet_hours Whether the watchdog is currently inside a configured quiet-hours window (1) or not (0)",
         "# TYPE hermes_watchdog_in_quiet_hours gauge",
         f"hermes_watchdog_in_quiet_hours {1 if in_quiet_hours else 0}",
+        "# HELP hermes_watchdog_recoveries_total Recorded incidents whose breach went back to normal since start",
+        "# TYPE hermes_watchdog_recoveries_total counter",
+        f"hermes_watchdog_recoveries_total {recoveries_total}",
         "# HELP hermes_watchdog_in_maintenance Whether a maintenance window (hermes-ic maintenance) is active",
         "# TYPE hermes_watchdog_in_maintenance gauge",
         f"hermes_watchdog_in_maintenance {1 if in_maintenance else 0}",

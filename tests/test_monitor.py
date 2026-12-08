@@ -950,6 +950,10 @@ class TestRunOnceAndPagerDutyResolve:
         monkeypatch.setattr(wd, "ESCALATION_FILE", tmp_path / "p0_escalations.json")
         monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
         monkeypatch.setattr(wd.maintenance, "MAINTENANCE_FILE", tmp_path / "maintenance.json")
+        monkeypatch.setattr(wd.forecast, "DISK_HISTORY_FILE", tmp_path / "disk_history.json")
+        monkeypatch.setattr(wd, "OPEN_SINCE_FILE", tmp_path / "open_since.json")
+        monkeypatch.setattr(wd, "RECOVERIES_LOG", tmp_path / "recoveries.jsonl")
+        monkeypatch.setattr(wd, "ACKS_FILE", tmp_path / "acks.json")
         # write_incident() also calls into monitor.flapping (always) and
         # monitor.incident_db (to keep the search index in sync) - these
         # are separate modules with their own home-directory-derived
@@ -2440,6 +2444,10 @@ def _isolate_watchdog_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(wd, "ESCALATION_FILE", tmp_path / "p0_escalations.json")
     monkeypatch.setattr(wd, "NOTIFY_RATE_FILE", tmp_path / "notification_rate.json")
     monkeypatch.setattr(wd.maintenance, "MAINTENANCE_FILE", tmp_path / "maintenance.json")
+    monkeypatch.setattr(wd.forecast, "DISK_HISTORY_FILE", tmp_path / "disk_history.json")
+    monkeypatch.setattr(wd, "OPEN_SINCE_FILE", tmp_path / "open_since.json")
+    monkeypatch.setattr(wd, "RECOVERIES_LOG", tmp_path / "recoveries.jsonl")
+    monkeypatch.setattr(wd, "ACKS_FILE", tmp_path / "acks.json")
     monkeypatch.setattr(flapping_mod, "FREQUENCY_FILE", tmp_path / "incident_frequency.json")
     monkeypatch.setattr(idb, "INCIDENT_DIR", tmp_path)
     monkeypatch.setattr(idb, "HISTORY_LOG", tmp_path / "history.jsonl")
@@ -2959,7 +2967,9 @@ class TestPrometheusNewMetrics:
         metrics = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=1, failed_services=[],
                           check_results=[{"name": "web", "type": "http", "ok": True, "latency_seconds": 0.1},
                                          {"name": "cert", "type": "tls", "ok": True, "latency_seconds": 0.1,
-                                          "expires_in_days": 40.0}])
+                                          "expires_in_days": 40.0}],
+                          extra_disks=[{"path": "/var", "percent": 50.0, "threshold": 90.0}],
+                          disk_forecasts={"/var": 30.0})
         pe.update_latest_metrics(metrics, metrics.breaches(WatchdogConfig()))
         exported = set(_re.findall(r"^(hermes_watchdog_\w+)", pe.render_prometheus_text(), _re.MULTILINE))
         dashboard = json.loads(
@@ -2976,7 +2986,8 @@ class TestPrometheusNewMetrics:
                      "hermes_watchdog_last_check_timestamp_seconds", "hermes_watchdog_check_up",
                      "hermes_watchdog_check_latency_seconds", "hermes_watchdog_notifications_suppressed_total",
                      "hermes_watchdog_missing_processes_count", "hermes_watchdog_cert_expiry_days",
-                     "hermes_watchdog_in_maintenance"):
+                     "hermes_watchdog_in_maintenance", "hermes_watchdog_disk_usage_percent",
+                     "hermes_watchdog_disk_full_in_hours", "hermes_watchdog_recoveries_total"):
             assert name in referenced, f"{name} has no Grafana panel"
 
 
@@ -4667,3 +4678,463 @@ class TestMaintenanceMode:
         assert "hermes_watchdog_in_maintenance 1" in pe.render_prometheus_text()
         wd._maintenance_at("2026-01-01T10:15:00+00:00")
         assert "hermes_watchdog_in_maintenance 0" in pe.render_prometheus_text()
+
+
+# ---------------------------------------------------------------------------
+# 2.13.0: multiple disks and disk-full forecast
+# ---------------------------------------------------------------------------
+
+def _forecast_series(f, path, start, minutes, step, start_pct, pct_per_hour, window=6, history=None):
+    result = None
+    for i in range(0, minutes + 1, step):
+        ts = (start + timedelta(minutes=i)).isoformat()
+        result = f.forecast({path: start_pct + pct_per_hour * i / 60}, ts, window, history)
+    return result
+
+
+class TestDiskForecast:
+
+    T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def test_growing_disk_forecast(self, tmp_path):
+        from monitor import forecast as f
+        res = _forecast_series(f, "/var", self.T0, 360, 5, 70, 2, history=tmp_path / "h.json")
+        assert res["/var"] == 9.0  # 82% now, +2%/h -> 9h to 100%
+
+    def test_noisy_growth_is_still_close(self, tmp_path):
+        import random
+
+        from monitor import forecast as f
+        rnd = random.Random(3)
+        res = None
+        for i in range(0, 361, 5):
+            pct = 70 + 2 * i / 60 + rnd.uniform(-0.5, 0.5)
+            res = f.forecast({"/var": pct}, (self.T0 + timedelta(minutes=i)).isoformat(), 6, tmp_path / "h.json")
+        assert 8.0 <= res["/var"] <= 10.0
+
+    def test_flat_or_shrinking_disk_has_no_forecast(self, tmp_path):
+        from monitor import forecast as f
+        flat = _forecast_series(f, "/", self.T0, 360, 5, 50, 0, history=tmp_path / "a.json")
+        shrinking = _forecast_series(f, "/", self.T0, 360, 5, 50, -1, history=tmp_path / "b.json")
+        assert flat["/"] is None and shrinking["/"] is None
+
+    def test_needs_enough_samples_and_span(self, tmp_path):
+        from monitor import forecast as f
+        few = _forecast_series(f, "/", self.T0, 15, 5, 50, 10, history=tmp_path / "a.json")   # 4 samples
+        short = _forecast_series(f, "/", self.T0, 40, 1, 50, 10, history=tmp_path / "b.json")  # < window/4
+        assert few["/"] is None and short["/"] is None
+
+    def test_already_full_is_zero(self):
+        from monitor import forecast as f
+        now = self.T0.timestamp()
+        samples = [[now - 3600 * (6 - i), 96 + i] for i in range(7)]
+        assert f.hours_until_full(samples, now, 6) == 0.0
+
+    def test_history_is_pruned_and_unmeasured_paths_forgotten(self, tmp_path):
+        from monitor import forecast as f
+        h = tmp_path / "h.json"
+        f.record_samples({"/a": 1.0, "/b": 2.0}, self.T0.isoformat(), 1, h)
+        f.record_samples({"/a": 1.0}, (self.T0 + timedelta(hours=5)).isoformat(), 1, h)
+        data = f.load_history(h)
+        assert list(data) == ["/a"]
+        assert len(data["/a"]) == 1  # the 5h-old sample is outside 2x the 1h window
+
+    def test_corrupt_history_and_bad_timestamp_never_raise(self, tmp_path):
+        from monitor import forecast as f
+        h = tmp_path / "h.json"
+        h.write_text("{not json")
+        assert f.forecast({"/": 50.0}, self.T0.isoformat(), 6, h) == {"/": None}
+        assert f.forecast({"/": 50.0}, "yesterday", 6, h) == {"/": None}
+        h.write_text(json.dumps({"/": [[1, 2], "junk", [True, 3]]}))
+        assert f.load_history(h) == {"/": [[1.0, 2.0]]}
+
+    def test_disk_forecast_breach(self):
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=50, failed_services=[],
+                    disk_forecasts={"/": 10.0, "/var": None})
+        assert m.breaches(WatchdogConfig(disk_forecast_hours=24))["disk_forecast"] is True
+        assert m.breaches(WatchdogConfig(disk_forecast_hours=6))["disk_forecast"] is False
+        assert m.breaches(WatchdogConfig())["disk_forecast"] is False  # disabled by default
+
+    def test_collect_metrics_records_and_forecasts(self, tmp_path, monkeypatch):
+        import monitor.watchdog as wd
+        monkeypatch.setattr(wd.forecast, "DISK_HISTORY_FILE", tmp_path / "disk_history.json")
+        with patch.object(wd.psutil, "cpu_percent", return_value=1.0):
+            m = wd.collect_metrics(WatchdogConfig(disk_forecast_hours=24))
+        assert set(m.disk_forecasts) == {"/"} and m.disk_forecasts["/"] is None  # one sample so far
+        assert json.loads((tmp_path / "disk_history.json").read_text())["/"]
+        with patch.object(wd.psutil, "cpu_percent", return_value=1.0):
+            m2 = wd.collect_metrics(WatchdogConfig())
+        assert m2.disk_forecasts == {}
+
+    def test_fallback_for_forecast_is_disk_p2(self):
+        from monitor.watchdog import fallback_diagnosis
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=70, failed_services=[])
+        d = fallback_diagnosis(m, {"disk_forecast": True}, "no key")
+        assert (d["severity"], d["category"]) == ("P2", "disk")
+
+
+class TestExtraDisks:
+
+    def test_normalize(self):
+        from monitor.watchdog import normalize_extra_disks
+        cfg = WatchdogConfig(disk_path="/", disk_threshold=90, extra_disk_paths=[
+            "/var", {"path": "/data", "threshold": 75}, {"path": "/x", "threshold": "high"},
+            "/", "/var", 42, {"threshold": 5},
+        ])
+        assert normalize_extra_disks(cfg) == [
+            {"path": "/var", "threshold": 90.0},
+            {"path": "/data", "threshold": 75.0},
+            {"path": "/x", "threshold": 90.0},
+        ]
+
+    def test_extra_disk_breach_and_unavailable(self):
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=10, failed_services=[],
+                    extra_disks=[{"path": "/data", "percent": 80.0, "threshold": 75.0},
+                                 {"path": "/gone", "percent": None, "threshold": 1.0}])
+        assert m.breaches(WatchdogConfig())["disk"] is True
+        m.extra_disks[0]["percent"] = 70.0
+        assert m.breaches(WatchdogConfig())["disk"] is False
+
+    def test_collect_metrics_reads_extra_disks(self, tmp_path):
+        import monitor.watchdog as wd
+        cfg = WatchdogConfig(extra_disk_paths=[str(tmp_path), {"path": str(tmp_path / "missing"), "threshold": 50}])
+        with patch.object(wd.psutil, "cpu_percent", return_value=1.0):
+            m = wd.collect_metrics(cfg)
+        assert m.extra_disks[0]["path"] == str(tmp_path) and 0 <= m.extra_disks[0]["percent"] <= 100
+        assert m.extra_disks[1]["percent"] is None
+
+    def test_disk_summary_and_prompt(self, monkeypatch):
+        import monitor.watchdog as wd
+        cfg = WatchdogConfig(disk_threshold=90)
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=50, failed_services=[],
+                    extra_disks=[{"path": "/var", "percent": 88.0, "threshold": 85.0},
+                                 {"path": "/gone", "percent": None, "threshold": 90.0}],
+                    disk_forecasts={"/var": 7.5})
+        summary = m.disk_summary(cfg)
+        assert "/ 50.0% (threshold 90%)" in summary
+        assert "/var 88.0% (threshold 85%), full in ~7.5h at the current rate" in summary
+        assert "/gone unavailable" in summary
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        fake = MagicMock()
+        fake.messages.create.return_value.content = [MagicMock(type="text", text=json.dumps(_P1_DIAGNOSIS))]
+        with patch.object(wd, "ANTHROPIC_AVAILABLE", True), \
+             patch.object(wd, "anthropic", MagicMock(Anthropic=MagicMock(return_value=fake)), create=True):
+            wd.triage_with_claude(m, m.breaches(cfg), cfg)
+        assert "full in ~7.5h" in fake.messages.create.call_args.kwargs["messages"][0]["content"]
+
+    def test_prometheus_disk_gauges(self):
+        from monitor import prometheus_exporter as pe
+        m = Metrics(timestamp="t", cpu_percent=1, mem_percent=1, disk_percent=50, failed_services=[],
+                    extra_disks=[{"path": "/var", "percent": 88.0, "threshold": 85.0},
+                                 {"path": "/gone", "percent": None, "threshold": 90.0}],
+                    disk_forecasts={"/var": 7.5, "/": None})
+        pe.update_latest_metrics(m, m.breaches(WatchdogConfig()))
+        text = pe.render_prometheus_text()
+        assert 'hermes_watchdog_disk_usage_percent{path="/var"} 88.0' in text
+        assert 'disk_usage_percent{path="/gone"}' not in text
+        assert 'hermes_watchdog_disk_full_in_hours{path="/var"} 7.5' in text
+        assert 'disk_full_in_hours{path="/"}' not in text
+
+    def test_validate(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text(
+            f"extra_disk_paths:\n  - {tmp_path}\n  - path: {tmp_path}\n    threshold: 80\n"
+            "disk_forecast_hours: 24\ndisk_forecast_window_hours: 6\n"
+        )
+        assert validate_config(str(p)) == ([], [])
+        p.write_text(
+            "extra_disk_paths:\n  - 5\n  - path: /nope-xyz\n    threshold: 150\n    warn: 1\n  - /\n"
+            "disk_forecast_hours: -1\ndisk_forecast_window_hours: 0\n"
+        )
+        errors, warnings = validate_config(str(p))
+        joined_e, joined_w = "\n".join(errors), "\n".join(warnings)
+        for needle in ("extra_disk_paths[0]", "extra_disk_paths[1].threshold", "disk_forecast_hours",
+                       "disk_forecast_window_hours"):
+            assert needle in joined_e, needle
+        for needle in ("unknown key 'warn'", "/nope-xyz", "same as 'disk_path'"):
+            assert needle in joined_w, needle
+        p.write_text("disk_forecast_hours: 12\ndisk_forecast_window_hours: 0.1\npoll_interval_seconds: 300\n")
+        assert any("never have enough samples" in w for w in validate_config(str(p))[1])
+
+
+# ---------------------------------------------------------------------------
+# 2.13.0: recovery tracking, recovery notifications, time-to-recover
+# ---------------------------------------------------------------------------
+
+class TestRecoveryTracking:
+
+    def _cycle(self, wd, cfg, notifier, stamps_and_cpu):
+        with patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING):
+            for ts, cpu in stamps_and_cpu:
+                with patch.object(wd, "collect_metrics", return_value=_metrics_at(ts, cpu=cpu)):
+                    wd.run_once(cfg, notifier, quiet=True)
+
+    def test_recovery_is_logged_with_duration(self, tmp_path, monkeypatch):
+        from monitor import prometheus_exporter as pe
+        pe.reset_counters()
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._cycle(wd, WatchdogConfig(), Notifier(), [
+            ("2026-01-01T10:00:00+00:00", 99), ("2026-01-01T10:05:00+00:00", 99), ("2026-01-01T10:15:00+00:00", 5),
+        ])
+        rec = [json.loads(line) for line in wd.RECOVERIES_LOG.read_text().splitlines()]
+        assert len(rec) == 1
+        assert rec[0]["dedup_key"] == "hermes-ic-cpu" and rec[0]["category"] == "cpu"
+        assert rec[0]["opened_at"] == "2026-01-01T10:00:00+00:00"  # first breach, not the latest
+        assert rec[0]["duration_minutes"] == 15.0
+        assert json.loads(wd.OPEN_SINCE_FILE.read_text()) == {}
+        assert "hermes_watchdog_recoveries_total 1" in pe.render_prometheus_text()
+        pe.reset_counters()
+
+    def test_no_recovery_notification_by_default(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        with patch.object(notifier, "send_alert"), patch.object(notifier, "send") as mock_send:
+            self._cycle(wd, WatchdogConfig(), notifier, [
+                ("2026-01-01T10:00:00+00:00", 99), ("2026-01-01T10:15:00+00:00", 5),
+            ])
+        mock_send.assert_not_called()
+
+    def test_recovery_notification(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x", pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert"), patch.object(notifier, "resolve_pagerduty_event"), \
+             patch.object(notifier, "send") as mock_send:
+            self._cycle(wd, WatchdogConfig(notify_on_recovery=True), notifier, [
+                ("2026-01-01T10:00:00+00:00", 99), ("2026-01-01T10:23:00+00:00", 5),
+            ])
+        mock_send.assert_called_once()
+        assert mock_send.call_args.kwargs["title"] == "✅ RECOVERED - cpu"
+        assert "back to normal after 23 min" in mock_send.call_args.args[0]
+        assert "pagerduty" not in mock_send.call_args.kwargs["channels"]
+
+    def test_recovery_notification_held_in_quiet_hours_and_routing(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        for cfg in (
+            WatchdogConfig(notify_on_recovery=True, quiet_hours=[{"start": "10:10", "end": "11:00"}]),
+            WatchdogConfig(notify_on_recovery=True, notification_routing=[{"categories": ["cpu"], "channels": []}]),
+        ):
+            with patch.object(notifier, "send_alert"), patch.object(notifier, "send") as mock_send:
+                self._cycle(wd, cfg, notifier, [
+                    ("2026-01-01T10:00:00+00:00", 99), ("2026-01-01T10:15:00+00:00", 5),
+                ])
+            mock_send.assert_not_called()
+
+    def test_watch_forever_logs_recoveries(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        seq = [_metrics_at("2026-01-01T10:00:00+00:00"), _metrics_at("2026-01-01T10:07:00+00:00", cpu=5)]
+        with patch.object(wd, "collect_metrics", side_effect=seq), \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(wd.time, "sleep"):
+            wd.watch_forever(WatchdogConfig(consecutive_breaches_required=1), Notifier(), max_iterations=2)
+        rec = json.loads(wd.RECOVERIES_LOG.read_text().splitlines()[0])
+        assert rec["duration_minutes"] == 7.0
+
+    def test_recovery_bookkeeping_errors_never_raise(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        wd._save_open_incidents({"cpu": "hermes-ic-cpu"})
+        with patch.object(wd, "_record_recoveries", side_effect=OSError("disk full")):
+            assert wd._resolve_recovered_breaches({"cpu": False}, Notifier()) == {}
+
+    def test_digest_reports_time_to_recover(self, tmp_path, monkeypatch):
+        import monitor.incident_db as idb
+        monkeypatch.setattr(idb, "INCIDENT_DIR", tmp_path)
+        monkeypatch.setattr(idb, "HISTORY_LOG", tmp_path / "history.jsonl")
+        monkeypatch.setattr(idb, "DB_PATH", tmp_path / "incidents.db")
+        now = datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc)
+        (tmp_path / "history.jsonl").write_text(json.dumps({
+            "timestamp": (now - timedelta(hours=3)).isoformat(), "severity": "P1", "category": "disk",
+            "root_cause": "x", "auto_remediated": False, "report_file": "r.md",
+        }) + "\n")
+        (tmp_path / "recoveries.jsonl").write_text("\n".join([
+            json.dumps({"timestamp": (now - timedelta(hours=1)).isoformat(), "category": "disk", "duration_minutes": 40}),
+            json.dumps({"timestamp": (now - timedelta(hours=2)).isoformat(), "category": "cpu", "duration_minutes": 10}),
+            json.dumps({"timestamp": (now - timedelta(hours=2)).isoformat(), "category": "cpu", "duration_minutes": None}),
+            json.dumps({"timestamp": (now - timedelta(days=30)).isoformat(), "category": "cpu", "duration_minutes": 999}),
+            "not json",
+        ]) + "\n")
+        conn = idb.get_connection()
+        idb.sync(conn)
+        d = idb.compute_digest(7, conn=conn, now=now)
+        assert d["recoveries"] == {"count": 3, "median_minutes": 25.0, "longest_minutes": 40.0, "longest_category": "disk"}
+        assert "Recovered: 3 - median time to recover 25 min, longest 40 min (disk)" in idb.format_digest(d)
+
+
+# ---------------------------------------------------------------------------
+# 2.13.0: hermes-ic ack
+# ---------------------------------------------------------------------------
+
+class TestAcknowledge:
+
+    def _open(self, wd, keys=("cpu",), since="2026-01-01T10:00:00+00:00"):
+        open_incidents = wd._load_open_incidents()
+        return wd._record_open_incident(list(keys), open_incidents, since)
+
+    def test_list_and_ack_by_category_key_or_dedup(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        assert wd.list_open_incidents() == []
+        self._open(wd, ("mem",))
+        rows = wd.list_open_incidents()
+        assert rows[0]["dedup_key"] == "hermes-ic-mem" and rows[0]["category"] == "memory"
+        assert rows[0]["since"] == "2026-01-01T10:00:00+00:00" and rows[0]["acknowledged"] is None
+        for target in ("memory", "mem", "hermes-ic-mem"):
+            assert wd.acknowledge(target, note="on it")["dedup_key"] == "hermes-ic-mem"
+        assert wd.list_open_incidents()[0]["acknowledged"]["note"] == "on it"
+
+    def test_no_match_and_ambiguous(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._open(wd, ("endpoint",))
+        self._open(wd, ("certificate",))
+        for target, message in (("disk", "no open incident"), ("network", "matches several")):
+            try:
+                wd.acknowledge(target)
+                raise AssertionError(target)
+            except ValueError as exc:
+                assert message in str(exc)
+
+    def test_ack_stops_p0_reminders_and_is_cleared_on_recovery(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._open(wd)
+        wd._save_escalations({"hermes-ic-cpu": {
+            "keys": ["cpu"], "category": "cpu", "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00", "reminders": 0, "report": "r.md",
+        }})
+        wd.acknowledge("cpu")
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        cfg = WatchdogConfig(p0_renotify_minutes=15)
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(_metrics_at("2026-01-01T11:00:00+00:00"), {"cpu": True}, cfg, notifier, quiet=True)
+        mock_send.assert_not_called()
+        with patch.object(notifier, "resolve_pagerduty_event"):
+            wd._resolve_recovered_breaches({"cpu": False}, notifier, quiet=True, timestamp="2026-01-01T11:10:00+00:00")
+        assert json.loads(wd.ACKS_FILE.read_text()) == {}
+
+    def test_unacknowledged_reminder_tells_how_to_ack(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        wd._save_escalations({"hermes-ic-cpu": {
+            "keys": ["cpu"], "category": "cpu", "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00", "reminders": 0, "report": "r.md",
+        }})
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(_metrics_at("2026-01-01T10:20:00+00:00"), {"cpu": True},
+                                    WatchdogConfig(p0_renotify_minutes=15), notifier, quiet=True)
+        assert "hermes-ic ack hermes-ic-cpu" in mock_send.call_args.kwargs["detail"]
+
+    @patch("monitor.notifier.urllib.request.urlopen")
+    def test_pagerduty_acknowledge_payload(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.status = 202
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        assert Notifier().acknowledge_pagerduty_event("hermes-ic-cpu") is None
+        result = Notifier(pagerduty_routing_key="R0UTING-KEY").acknowledge_pagerduty_event("hermes-ic-cpu")
+        assert result.ok is True
+        body = json.loads(mock_urlopen.call_args[0][0].data.decode())
+        assert body == {"routing_key": "R0UTING-KEY", "event_action": "acknowledge", "dedup_key": "hermes-ic-cpu"}
+
+    def test_cli(self, tmp_path, monkeypatch, capsys):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        for var in ("PAGERDUTY_ROUTING_KEY", "DISCORD_WEBHOOK_URL", "SLACK_WEBHOOK_URL"):
+            monkeypatch.delenv(var, raising=False)
+        from monitor.cli import main
+        assert main(["ack"]) == 0
+        assert "No open incidents." in capsys.readouterr().out
+        self._open(wd, ("disk",))
+        assert main(["ack"]) == 0
+        listing = capsys.readouterr().out
+        assert "hermes-ic-disk" in listing and "not acknowledged" in listing
+        assert main(["ack", "disk", "--note", "rotating logs"]) == 0
+        assert "Acknowledged hermes-ic-disk" in capsys.readouterr().out
+        assert main(["ack"]) == 0
+        assert "ACKED by" in capsys.readouterr().out
+        assert main(["ack", "cpu"]) == 2
+
+    def test_cli_reports_pagerduty_failure(self, tmp_path, monkeypatch, capsys):
+        from monitor.notifier import NotifyResult
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        self._open(wd)
+        monkeypatch.setenv("PAGERDUTY_ROUTING_KEY", "R0UTING-KEY")
+        with patch("monitor.notifier.Notifier.acknowledge_pagerduty_event",
+                   return_value=NotifyResult("events.pagerduty.com", False, "HTTP 500")):
+            assert wd.ack_main(["cpu"]) == 1
+        assert "PagerDuty acknowledge FAILED" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 2.13.0: runbook links
+# ---------------------------------------------------------------------------
+
+class TestRunbooks:
+
+    def test_runbook_for(self):
+        from monitor.watchdog import runbook_for
+        cfg = WatchdogConfig(runbooks={"disk": "https://wiki/disk", "MEM": "https://wiki/mem",
+                                       "default": "https://wiki/oncall"})
+        assert runbook_for(cfg, "disk") == "https://wiki/disk"
+        assert runbook_for(cfg, "memory") == "https://wiki/mem"
+        assert runbook_for(cfg, "network") == "https://wiki/oncall"
+        assert runbook_for(WatchdogConfig(), "disk") == ""
+
+    def test_alert_and_report_include_runbook(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        cfg = WatchdogConfig(runbooks={"cpu": "https://wiki/cpu-runbook"})
+        notifier = Notifier(slack_webhook_url="https://hooks.slack.com/x")
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING), \
+             patch.object(notifier, "send_alert") as mock_send:
+            report = wd.run_once(cfg, notifier, quiet=True)
+        assert "Runbook: https://wiki/cpu-runbook" in mock_send.call_args.kwargs["detail"]
+        assert "## Runbook\nhttps://wiki/cpu-runbook" in report.read_text()
+
+    def test_no_runbook_section_without_config(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        with patch.object(wd, "collect_metrics", return_value=_metrics_at("2026-01-01T10:00:00+00:00")), \
+             patch.object(wd, "triage_with_claude", return_value=_P1_DIAGNOSIS), \
+             patch("monitor.flapping.record_and_check", return_value=_NOT_FLAPPING):
+            report = wd.run_once(WatchdogConfig(), Notifier(), quiet=True)
+        assert "## Runbook" not in report.read_text()
+
+    def test_p0_reminder_includes_runbook(self, tmp_path, monkeypatch):
+        wd = _isolate_watchdog_paths(monkeypatch, tmp_path)
+        wd._save_escalations({"hermes-ic-cpu": {
+            "keys": ["cpu"], "category": "cpu", "first_seen": "2026-01-01T10:00:00+00:00",
+            "last_notified": "2026-01-01T10:00:00+00:00", "reminders": 0, "report": "r.md",
+        }})
+        notifier = Notifier(pagerduty_routing_key="R0UTING-KEY")
+        with patch.object(notifier, "send_alert") as mock_send:
+            wd.check_p0_escalations(_metrics_at("2026-01-01T10:20:00+00:00"), {"cpu": True},
+                                    WatchdogConfig(p0_renotify_minutes=15, runbooks={"default": "https://wiki/p0"}),
+                                    notifier, quiet=True)
+        assert "Runbook: https://wiki/p0" in mock_send.call_args.kwargs["detail"]
+
+    def test_validate(self, tmp_path):
+        p = tmp_path / "cfg.yaml"
+        p.write_text("runbooks:\n  disk: https://wiki/disk\n  default: see #oncall\nnotify_on_recovery: true\n")
+        assert validate_config(str(p)) == ([], [])
+        p.write_text("runbooks:\n  kubernetes: https://x\nnotify_on_recovery: yes-please\n")
+        errors, warnings = validate_config(str(p))
+        assert any("notify_on_recovery" in e for e in errors)
+        assert any("kubernetes" in w for w in warnings)
+        p.write_text("runbooks: [a, b]\n")
+        assert any("'runbooks' must map" in e for e in validate_config(str(p))[0])
+
+
+class TestStateIsolation:
+
+    def test_conftest_redirects_every_state_file(self):
+        from pathlib import Path as _Path
+
+        import monitor.baseline as baseline
+        import monitor.flapping as flapping
+        import monitor.forecast as fc
+        import monitor.incident_db as idb
+        import monitor.maintenance as mnt
+        import monitor.watchdog as wd
+        home = _Path.home() / ".hermes"
+        for value in (wd.HISTORY_LOG, wd.OPEN_INCIDENTS_FILE, wd.ACKS_FILE, wd.RECOVERIES_LOG,
+                      wd.OPEN_SINCE_FILE, idb.DB_PATH, baseline.BASELINE_FILE, flapping.FREQUENCY_FILE,
+                      fc.DISK_HISTORY_FILE, mnt.MAINTENANCE_FILE):
+            assert home not in value.parents, value
