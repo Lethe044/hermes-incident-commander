@@ -7,7 +7,7 @@
 # shell access for the model (same as everywhere else - see SAFETY.md),
 # runs as an unprivileged user, and needs no Docker socket.
 
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 LABEL org.opencontainers.image.title="hermes-incident-commander" \
       org.opencontainers.image.description="Autonomous SRE watchdog: detects, diagnoses and (allow-listed) remediates host incidents" \
