@@ -30,3 +30,10 @@ open_pagerduty_incidents.json
 .idea/
 .DS_Store
 *.swp
+
+# Documentation build and coverage output
+site/
+coverage.json
+.coverage
+.coverage.*
+htmlcov/

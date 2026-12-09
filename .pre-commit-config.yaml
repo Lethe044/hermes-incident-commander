@@ -1,0 +1,19 @@
+# Optional local hooks: `pip install pre-commit && pre-commit install`.
+# CI runs the same ruff checks, so this only catches problems earlier.
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+        args: [--allow-multiple-documents, --unsafe]   # mkdocs.yml uses a !!python/name tag
+      - id: check-toml
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.9
+    hooks:
+      - id: ruff
+        args: [--select, "F,E9"]
+        files: ^(monitor|environments|demo)/

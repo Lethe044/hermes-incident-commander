@@ -896,7 +896,7 @@ def collect_metrics(cfg: WatchdogConfig) -> Metrics:
         mem_percent=mem,
         disk_percent=disk,
         failed_services=failed,
-        failed_checks=[f"{r['name']} ({r['detail']})" for r in check_results if not r["ok"]],
+        failed_checks=[f"{r['name']}: {r['detail']}" for r in check_results if not r["ok"]],
         missing_processes=missing,
         check_results=check_results,
         extra_disks=extra_disks,
@@ -2148,7 +2148,7 @@ def main() -> None:
     parser.add_argument("--disk-threshold", type=float, default=None)
     parser.add_argument("--disk-path", type=str, default=None)
     parser.add_argument("--interval", type=int, default=None, help="Poll interval in seconds")
-    parser.add_argument("--no-notify", action="store_true", help="Disable Discord/Slack notifications")
+    parser.add_argument("--no-notify", action="store_true", help="Disable all notifications (Discord, Slack, Teams, PagerDuty, webhook)")
     args = parser.parse_args()
 
     if args.print_example_config:

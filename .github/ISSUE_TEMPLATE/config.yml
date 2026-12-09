@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or idea
+    url: https://github.com/Lethe044/hermes-incident-commander/discussions
+    about: Ask how to set something up, or share how you use it.
+  - name: Documentation
+    url: https://lethe044.github.io/hermes-incident-commander/
+    about: Getting started, configuration reference and deployment guides.
+  - name: Report a security vulnerability
+    url: https://github.com/Lethe044/hermes-incident-commander/security/advisories/new
+    about: Please report security problems privately, not as a public issue.

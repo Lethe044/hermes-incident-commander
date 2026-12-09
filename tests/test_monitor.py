@@ -3940,7 +3940,7 @@ class TestEndpointChecks:
         monkeypatch.setattr(wd.endpoint_checks, "find_missing_processes", lambda names: ["redis-server"])
         with patch.object(wd.psutil, "cpu_percent", return_value=1.0):
             m = wd.collect_metrics(WatchdogConfig())
-        assert m.failed_checks == ["web (HTTP 503 (expected 2xx/3xx))"]
+        assert m.failed_checks == ["web: HTTP 503 (expected 2xx/3xx)"]
         assert m.missing_processes == ["redis-server"]
         assert len(m.check_results) == 2
 

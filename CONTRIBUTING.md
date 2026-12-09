@@ -1,7 +1,7 @@
 # Contributing to Hermes Incident Commander
 
 Contributions are welcome - new incident scenarios, notifier integrations,
-dashboard improvements, or bug fixes. See [ROADMAP.md](ROADMAP.md) for a
+dashboard improvements, or bug fixes. See [ROADMAP.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/ROADMAP.md) for a
 running list of ideas if you're looking for something to work on.
 
 ## Getting set up
@@ -10,6 +10,7 @@ running list of ideas if you're looking for something to work on.
 git clone https://github.com/Lethe044/hermes-incident-commander.git
 cd hermes-incident-commander
 pip install -e ".[dev]"
+pre-commit install        # optional: run the same lint checks on every commit
 ```
 
 ## Running checks locally
@@ -18,12 +19,34 @@ pip install -e ".[dev]"
 # Fast - no API key, no dependencies beyond requirements.txt
 python environments/incident_env.py --smoke-test
 
-# Full suite
-pytest tests/ -v
+# Full suite, with the same coverage floor CI enforces for monitor/
+pytest tests/ --cov=monitor --cov-fail-under=85
 
-# Lint
-ruff check .
+# Lint - CI fails on F/E9 (errors that break at runtime) in monitor/,
+# environments/ and demo/; the rest of the report is informational
+ruff check monitor/ environments/ demo/ --select F,E9
+
+# Documentation site (strict: broken links fail)
+pip install -e ".[docs]"
+mkdocs serve              # http://127.0.0.1:8000
+mkdocs build --strict
 ```
+
+`tests/test_project.py` keeps the docs honest: a new config key, CLI flag,
+environment variable or Prometheus metric fails the suite until it is
+documented in `docs/`. Every test runs against a throwaway state directory
+(`tests/conftest.py`), so the suite never touches your real `~/.hermes`.
+
+## Documentation
+
+The site at <https://lethe044.github.io/hermes-incident-commander/> is built
+from `docs/` with MkDocs Material and published by
+`.github/workflows/docs.yml` on every push to `main`. `SAFETY.md`,
+`CHANGELOG.md`, `ROADMAP.md` and this file are included into it, so edit
+them in place - and use absolute GitHub links in them, because relative
+links break once the file is rendered inside the site. Keep `README.md`
+short: it's the front page on GitHub and on PyPI, and the details belong in
+the docs.
 
 ## Adding a new incident scenario
 
@@ -57,6 +80,9 @@ in tests).
   stays lightweight so the standalone tools (`monitor/`) work with just
   `pip install psutil anthropic pyyaml`.
 - Run `ruff check .` before opening a PR.
+- GitHub Actions in `.github/workflows/` are pinned to full commit SHAs
+  (with the version in a comment); Dependabot keeps them current. A test
+  rejects unpinned `uses:` lines.
 
 ## Pull requests
 
@@ -72,15 +98,17 @@ Everything after the GitHub Release is automated:
    `deploy/kubernetes/hermes-watchdog.yaml` (tests fail if any of them
    differ), and add a `## [X.Y.Z]` entry to `CHANGELOG.md` (a test fails
    if it's missing).
-2. Push to `main` and wait for the **CI** and **Docker** workflows to be
-   green.
+2. Push to `main` and wait for the **CI**, **Docker** and **Docs**
+   workflows to be green.
 3. Publish a GitHub Release with tag `vX.Y.Z`. That triggers:
    - `.github/workflows/publish.yml` - checks the tag matches
      `pyproject.toml`, builds the sdist + wheel, smoke-tests the wheel in a
-     clean virtualenv, and uploads to PyPI.
+     clean virtualenv, and uploads to PyPI with PEP 740 attestations.
    - `.github/workflows/docker.yml` - builds and smoke-tests the image, then
      pushes `ghcr.io/<owner>/hermes-incident-commander:X.Y.Z`, `:X.Y` and
-     `:latest` for linux/amd64 and linux/arm64.
+     `:latest` for linux/amd64 and linux/arm64, with an SBOM and build
+     provenance, and signs it with cosign (keyless, via the workflow's
+     OIDC identity).
 
 ### One-time PyPI setup (Trusted Publishing)
 

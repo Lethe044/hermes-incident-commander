@@ -3,7 +3,87 @@
 All notable changes to this project are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.13.0] - Unreleased
+## [2.14.0] - Unreleased
+
+A presentation and trust release: no change to how the watchdog behaves,
+but a new front page, a documentation site, and a hardened, verifiable
+release pipeline.
+
+### Added
+- **Documentation site** at <https://lethe044.github.io/hermes-incident-commander/>
+  (MkDocs Material, dark/light, search): getting started, what it monitors,
+  alerts and notifications, safe auto-remediation, incidents and the
+  dashboard, Prometheus and Grafana, deployment, a full configuration
+  reference, a command-line reference, Hermes Agent mode, and the security
+  model, changelog, roadmap and contributing guide included from the
+  repository files. Built with `mkdocs build --strict` on every push and PR
+  and published to GitHub Pages from `main` (`.github/workflows/docs.yml`).
+- **New README**: banner and logo, an animated terminal recording made from
+  real command output, a feature overview, a five-line quick start with
+  Docker/Kubernetes/systemd variants, a validated example config, a
+  "how it works" diagram, a side-by-side safety model, and an honest "how it
+  fits with other tools" section. Detailed material moved to the docs site;
+  the README went from about 1100 lines to about 250 and uses only absolute
+  links, so it renders the same on GitHub and PyPI.
+- **Social preview image** (`docs/assets/social-preview.png`, 1280x640) for
+  link cards.
+- **Coverage badge** served from the docs site through a shields.io
+  endpoint (`scripts/coverage_badge.py`) - no third-party coverage service.
+  CI now enforces at least 85% coverage of `monitor/`.
+- **CodeQL** (Python and GitHub Actions, `security-extended` queries) and
+  **OpenSSF Scorecard** workflows, with a Scorecard badge.
+- **Dependabot** for GitHub Actions, pip and the Docker base image.
+- **Signed, attested releases**: release images get an SBOM, maximum build
+  provenance and a keyless cosign signature; PyPI uploads explicitly
+  request PEP 740 attestations. Verification steps are in the deployment
+  guide and SECURITY.md.
+- **SECURITY.md** (private vulnerability reporting, scope, supported
+  versions), **CODE_OF_CONDUCT.md**, **CODEOWNERS**, YAML **issue forms**
+  (bug report with required version and deployment fields, feature request
+  with a safety-model checkbox, links to discussions, docs and private
+  security reports), and an updated pull request template.
+- `.pre-commit-config.yaml`, `make coverage`, `make docs`,
+  `make docs-serve`, and `docs` / extended `dev` extras in `pyproject.toml`.
+- `tests/test_project.py` - keeps the project honest: every config key
+  (with its default), CLI flag, `hermes-ic` command, environment variable
+  and Prometheus metric must be documented; every docs page must be in the
+  navigation; README and docs YAML examples must parse and the README
+  example config must validate; README links must be absolute; community
+  files must exist; the social preview must fit GitHub's limits; every
+  GitHub Action must be pinned to a commit SHA; every workflow must default
+  to read-only permissions; the CI Python matrix must match the package
+  classifiers; releases must stay attested and signed.
+
+### Changed
+- **CI runs the test suite on Python 3.13 as well** (3.10-3.13), and the
+  package declares 3.13 support. Earlier release notes that mentioned 3.13
+  were based on local runs only; it is now verified in CI.
+- Every GitHub Action in every workflow is pinned to a full commit SHA, and
+  every workflow defaults to read-only `contents` permission, with write
+  permissions granted per job only where needed.
+- The lint job now fails on Ruff `F`/`E9` findings (errors that break at
+  runtime) in `monitor/`, `environments/` and `demo/`; the full style
+  report stays informational.
+- Package metadata: clearer description, more search keywords, Linux and
+  console classifiers, and the Documentation and Security URLs now point to
+  the docs site and SECURITY.md.
+- Failed endpoint checks read `checkout: HTTP 503 (expected 2xx/3xx)`
+  instead of `checkout (HTTP 503 (expected 2xx/3xx))`.
+- `--no-notify` help now says it disables every channel, and the
+  `hermes_watchdog_check_up` / `hermes_watchdog_check_latency_seconds`
+  descriptions now mention TLS and DNS checks.
+
+### Fixed
+- README: a paragraph about maintenance windows had a list of unrelated
+  metric names spliced into the middle of a sentence, the metrics list was
+  missing the 2.13.0 metrics, and the "Running tests" and "Why" sections
+  still quoted 220 tests and Python 3.10-3.12. Unsourced figures (incident
+  cost per minute, average MTTR) were removed.
+
+### Tests
+- 22 new tests in `tests/test_project.py`. 455 tests total.
+
+## [2.13.0] - Released
 
 ### Added
 - **Disk-full forecast** (`monitor/forecast.py`, stdlib only) -

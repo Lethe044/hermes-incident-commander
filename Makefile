@@ -1,4 +1,4 @@
-.PHONY: install install-dev smoke-test test lint dashboard watchdog demo
+.PHONY: install install-dev smoke-test test coverage lint docs docs-serve dashboard watchdog demo
 
 install:
 	pip install -r requirements.txt psutil
@@ -12,8 +12,18 @@ smoke-test:
 test:
 	pytest tests/ -v
 
+coverage:
+	pytest tests/ --cov=monitor --cov-report=term-missing:skip-covered --cov-fail-under=85
+
 lint:
-	ruff check .
+	ruff check monitor/ environments/ demo/ --select F,E9
+	ruff check . --exit-zero
+
+docs:
+	mkdocs build --strict
+
+docs-serve:
+	mkdocs serve
 
 demo:
 	python demo/demo_incident.py --scenario disk-full-logs

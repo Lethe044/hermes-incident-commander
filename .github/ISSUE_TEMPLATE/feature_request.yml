@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest a check, integration or improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the situation - what happened, or what you couldn't do. "I was paged at 3 AM because..." is a great start.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds you've considered
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety
+      description: The standalone watchdog never gives the model a shell, and only acts through an explicit allow-list (see SAFETY.md).
+      options:
+        - label: This proposal keeps that model intact (or explains why it needs to change)
+          required: true

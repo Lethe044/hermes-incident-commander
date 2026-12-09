@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 200" width="880" height="200" role="img" aria-label="Hermes Incident Commander - detect, diagnose and safely remediate host incidents">
+  <rect width="880" height="200" rx="18" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="879" height="199" rx="18" fill="none" stroke="#30363d"/>
+  <g transform="translate(40,40) scale(1.9)">
+  <defs>
+    <linearGradient id="hic-gb" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f81f7"/><stop offset="1" stop-color="#a371f7"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 3 L57 12 V30 C57 46 46.5 56.5 32 61 C17.5 56.5 7 46 7 30 V12 Z" fill="url(#hic-gb)"/>
+  <path d="M32 7.5 L53 15 V30 C53 43.5 44.2 52.6 32 56.6 C19.8 52.6 11 43.5 11 30 V15 Z" fill="#0d1117" opacity="0.92"/>
+  <polyline points="14,34 23,34 27,25 32,44 37,18 41,34 50,34" fill="none" stroke="#3fb950" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+  <text x="190" y="92" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="40" font-weight="700" fill="#e6edf3">Hermes Incident Commander</text>
+  <text x="191" y="128" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="18" fill="#8b949e">Detect, diagnose and safely fix host incidents, with Claude on call.</text>
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13">
+    <rect x="191" y="146" width="118" height="26" rx="13" fill="#1f6feb26" stroke="#1f6feb66"/><text x="250" y="164" text-anchor="middle" fill="#79c0ff">safe defaults</text>
+    <rect x="319" y="146" width="140" height="26" rx="13" fill="#3fb95026" stroke="#3fb95066"/><text x="389" y="164" text-anchor="middle" fill="#56d364">allow-list fixes</text>
+    <rect x="469" y="146" width="118" height="26" rx="13" fill="#a371f726" stroke="#a371f766"/><text x="528" y="164" text-anchor="middle" fill="#d2a8ff">no LLM shell</text>
+    <rect x="597" y="146" width="150" height="26" rx="13" fill="#d2992226" stroke="#d2992266"/><text x="672" y="164" text-anchor="middle" fill="#e3b341">pip · docker · k8s</text>
+  </g>
+</svg>

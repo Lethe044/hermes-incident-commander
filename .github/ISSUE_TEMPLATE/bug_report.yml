@@ -1,0 +1,63 @@
+name: Bug report
+description: Something doesn't work the way the docs say it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. **Security problems go to a
+        [private report](https://github.com/Lethe044/hermes-incident-commander/security/advisories/new), not here.**
+        Please remove API keys, webhook URLs and hostnames you don't want to share from anything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you run, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. hermes-ic watch --config watchdog.yaml --once
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `hermes-ic version`
+      placeholder: hermes-ic 2.14.0
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How are you running it?
+      options:
+        - pip / from source, in the foreground or cron
+        - systemd (install-watchdog.sh)
+        - Docker / Compose
+        - Kubernetes
+        - Demo or Hermes Agent mode
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and Python version
+      placeholder: Ubuntu 24.04, Python 3.12
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config
+      description: The part of watchdog.yaml that matters, and the output of `--validate-config` if it's a config problem.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or traceback
+      render: text

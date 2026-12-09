@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Hermes Incident Commander logo">
+<g transform="translate(0,0) scale(1)">
+  <defs>
+    <linearGradient id="hic-gi" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f81f7"/><stop offset="1" stop-color="#a371f7"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 3 L57 12 V30 C57 46 46.5 56.5 32 61 C17.5 56.5 7 46 7 30 V12 Z" fill="url(#hic-gi)"/>
+  <path d="M32 7.5 L53 15 V30 C53 43.5 44.2 52.6 32 56.6 C19.8 52.6 11 43.5 11 30 V15 Z" fill="#0d1117" opacity="0.92"/>
+  <polyline points="14,34 23,34 27,25 32,44 37,18 41,34 50,34" fill="none" stroke="#3fb950" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

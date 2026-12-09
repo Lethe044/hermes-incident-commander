@@ -1,13 +1,13 @@
 # Roadmap
 
 A living backlog of ideas for Hermes Incident Commander. Unlike
-[CHANGELOG.md](CHANGELOG.md) (what shipped), this file is for what's next -
+[CHANGELOG.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/CHANGELOG.md) (what shipped), this file is for what's next -
 it's meant to be edited outside of releases, so the project always has
 somewhere to grow into.
 
 Items move from here into a release's `CHANGELOG.md` entry once they ship.
 If you want to pick one up, open an issue first so two people don't build
-the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
+the same thing - see [CONTRIBUTING.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/CONTRIBUTING.md).
 
 ## Under consideration
 
@@ -39,6 +39,13 @@ the same thing - see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Inode usage** - most "disk full" outages that aren't about bytes are
   about inodes; add an inode-percentage threshold alongside each
   filesystem.
+
+- **Pin the Docker base image by digest** - Scorecard's "Pinned
+  Dependencies" check also looks at the `FROM` line. Dependabot can keep a
+  digest-pinned `python:3.12-slim` current.
+- **Branch protection / rulesets on `main`** - require the CI, Docker,
+  Docs and CodeQL checks before merging (a repository setting, not code;
+  also part of the Scorecard score).
 
 ## Explicitly out of scope (for now)
 

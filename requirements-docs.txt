@@ -1,0 +1,4 @@
+# Documentation site (mkdocs.yml). Pinned: MkDocs 2.0 is announced as
+# incompatible with Material for MkDocs and its plugins - upgrade deliberately.
+mkdocs==1.6.1
+mkdocs-material==9.7.7

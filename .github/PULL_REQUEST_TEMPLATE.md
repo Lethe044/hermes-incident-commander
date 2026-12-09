@@ -1,18 +1,20 @@
 ## Summary
 
-<!-- What does this PR change and why? -->
+<!-- What does this PR change, and why? Link the issue if there is one. -->
 
 ## Type of change
 
 - [ ] Bug fix
-- [ ] New incident scenario
-- [ ] New feature (watchdog / dashboard / notifier / other)
+- [ ] New check, notifier or integration
+- [ ] Other feature (watchdog / dashboard / incident index / CLI)
+- [ ] New incident scenario (Hermes Agent mode / RL environment)
 - [ ] Documentation
 - [ ] Other
 
 ## Checklist
 
-- [ ] `pytest tests/ -v` passes locally
+- [ ] `pytest tests/` passes locally
 - [ ] `python environments/incident_env.py --smoke-test` passes
-- [ ] I added/updated tests for new behavior
-- [ ] I updated the README/CHANGELOG if user-facing behavior changed
+- [ ] I added or updated tests for new behavior
+- [ ] I updated the docs (`docs/`), `CHANGELOG.md` and, for new config keys, `docs/configuration.md`
+- [ ] The standalone watchdog still never gives the model a shell, and any new action is limited to an explicit allow-list (see `SAFETY.md`)

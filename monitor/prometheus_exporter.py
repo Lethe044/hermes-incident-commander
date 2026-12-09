@@ -170,7 +170,7 @@ def render_prometheus_text() -> str:
     check_results = getattr(metrics, "check_results", None) or []
     if check_results:
         lines.extend([
-            "# HELP hermes_watchdog_check_up Whether an HTTP/TCP check passed on the last poll (1) or not (0)",
+            "# HELP hermes_watchdog_check_up Whether an endpoint check (http, tcp, tls, dns) passed on the last poll (1) or not (0)",
             "# TYPE hermes_watchdog_check_up gauge",
         ])
         for r in check_results:
@@ -179,7 +179,7 @@ def render_prometheus_text() -> str:
                 f'{1 if r["ok"] else 0}'
             )
         lines.extend([
-            "# HELP hermes_watchdog_check_latency_seconds How long the last HTTP/TCP check took",
+            "# HELP hermes_watchdog_check_latency_seconds How long the last endpoint check (http, tcp, tls, dns) took",
             "# TYPE hermes_watchdog_check_latency_seconds gauge",
         ])
         for r in check_results:

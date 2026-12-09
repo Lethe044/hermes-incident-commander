@@ -166,8 +166,16 @@ And in 2.11.0:
   read-write.
 - **Release pipeline.** PyPI releases use Trusted Publishing (short-lived
   OIDC tokens issued to `.github/workflows/publish.yml` in this repository
-  only) - there is no long-lived PyPI token stored as a secret. The GHCR
-  image is pushed with the workflow's own `GITHUB_TOKEN`.
+  only) - there is no long-lived PyPI token stored as a secret - and carry
+  PEP 740 attestations. The GHCR image is pushed with the workflow's own
+  `GITHUB_TOKEN`, ships an SBOM and build provenance, and is signed
+  keylessly with cosign (from 2.14.0). Every GitHub Action the workflows use
+  is pinned to a full commit SHA, workflows default to read-only
+  permissions, and CodeQL and OpenSSF Scorecard run on every push. How to
+  verify a release yourself is in the
+  [deployment guide](https://lethe044.github.io/hermes-incident-commander/deployment/#verifying-what-you-run);
+  how to report a vulnerability is in
+  [SECURITY.md](https://github.com/Lethe044/hermes-incident-commander/blob/main/SECURITY.md).
 - `monitor/incident_db.py`'s SQLite database (`~/.hermes/incidents/incidents.db`)
   and `monitor/baseline.py`'s learned baseline
   (`~/.hermes/incidents/baseline.json`) are plain local files with the same
